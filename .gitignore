@@ -1,0 +1,17 @@
+# Build output
+bin/
+obj/
+TestResults/
+*.binlog
+
+# IDE
+.vs/
+*.user
+*.suo
+
+# Local configuration and secrets
+*.local.json
+.env
+.env.*
+*.snk
+*.pfx
