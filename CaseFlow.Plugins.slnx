@@ -1,5 +1,6 @@
 <Solution>
   <Folder Name="/src/">
+    <Project Path="src/CaseFlow.Plugins/CaseFlow.Plugins.csproj" />
     <Project Path="src/CaseFlow.Plugins.Domain/CaseFlow.Plugins.Domain.csproj" />
   </Folder>
   <Folder Name="/tests/">

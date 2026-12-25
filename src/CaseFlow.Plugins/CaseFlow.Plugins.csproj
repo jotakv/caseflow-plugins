@@ -1,0 +1,41 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    CaseFlow Dataverse plug-ins. Classic plug-in assembly (no dependent assemblies), sandbox, .NET Framework 4.6.2.
+    The Domain sources are compiled into this single DLL, so nothing else is uploaded to Dataverse.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net462</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <!-- Disabled so the verbatim DEV sources (PluginBase.cs, AssignCaseWork.cs) compile unchanged. -->
+    <Nullable>disable</Nullable>
+    <!-- CS8632: the linked Domain sources carry nullable annotations; they are checked by the Domain project build. -->
+    <NoWarn>$(NoWarn);CS8632</NoWarn>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AssemblyName>CaseFlow.Plugins</AssemblyName>
+    <RootNamespace>CaseFlow.Plugins</RootNamespace>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion>1.0.0.0</FileVersion>
+    <Authors>Allsetic</Authors>
+    <Description>CaseFlow server-side operations (al_AssignCaseWork US-04.3, al_TransitionRequestStatus US-04.1/US-04.6, al_request validation US-04.2).</Description>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <IsPackable>false</IsPackable>
+
+    <!--
+      Strong-name signing only when the private key is present locally (never committed, see .gitignore).
+      Offline builds are unsigned; DEV uploads must be signed with the key behind PublicKeyToken=7721c60528b681d1
+      (verify with the check-token option of scripts/register_plugins.py).
+    -->
+    <SignAssembly Condition="Exists('CaseFlow.Plugins.snk')">true</SignAssembly>
+    <AssemblyOriginatorKeyFile Condition="Exists('CaseFlow.Plugins.snk')">CaseFlow.Plugins.snk</AssemblyOriginatorKeyFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\CaseFlow.Plugins.Domain\**\*.cs" Exclude="..\CaseFlow.Plugins.Domain\obj\**;..\CaseFlow.Plugins.Domain\bin\**" LinkBase="Domain" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.CrmSdk.CoreAssemblies" Version="9.0.2.*" PrivateAssets="All" />
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.*" PrivateAssets="All" />
+  </ItemGroup>
+</Project>

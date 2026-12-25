@@ -86,6 +86,22 @@ public static class CustomApiNames
 {
     public const string TransitionRequestStatus = "al_TransitionRequestStatus";
     public const string AssignCaseWork = "al_AssignCaseWork";
+    public const string SubmitWorkReport = "al_SubmitWorkReport";
+    public const string PublishResolution = "al_PublishResolution";
+    public const string RequestAdditionalInfo = "al_RequestAdditionalInfo";
+
+    /// <summary>
+    /// Custom APIs whose own pipeline may write the server-owned al_request columns (US-04.2). Matched against
+    /// the server-side ParentContext chain, never against caller input.
+    /// </summary>
+    public static IReadOnlyList<string> TrustedForRequestWrites { get; } = Array.AsReadOnly(
+    [
+        TransitionRequestStatus,
+        AssignCaseWork,
+        SubmitWorkReport,
+        PublishResolution,
+        RequestAdditionalInfo,
+    ]);
 }
 
 public static class Tables
@@ -106,6 +122,7 @@ public static class RequestColumns
     public const string RequestTypeId = "al_requesttypeid";
     public const string ApplicantContactId = "al_applicantcontactid";
     public const string SourceChannel = "al_sourcechannel";
+    public const string Priority = "al_priority";
     public const string RequestStatus = "al_requeststatus";
     public const string ReceivedOn = "al_receivedon";
     public const string SubmittedOn = "al_submittedon";
@@ -121,6 +138,8 @@ public static class RequestTypeColumns
     public const string PortalEnabled = "al_portalenabled";
     public const string ValidFrom = "al_validfrom";
     public const string ValidTo = "al_validto";
+    public const string RequiresTechnicalWork = "al_requirestechnicalwork";
+    public const string AllowsAdditionalInfo = "al_allowsadditionalinfo";
 }
 
 public static class AssignmentColumns

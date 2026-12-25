@@ -21,6 +21,35 @@ public sealed class CaseFlowDomainException(string code, string message) : Excep
     public string Code { get; } = code;
 }
 
+/// <summary>
+/// Maps CF_ERR_* codes to the message prefixes deployed in DEV by al_AssignCaseWork (US-04.3) and
+/// classified by the EPIC 05 flows: CASEFLOW_CONTRACT, CASEFLOW_CONFLICT or CASEFLOW_FUNCTIONAL.
+/// </summary>
+public static class ErrorCategoryMapper
+{
+    public const string Contract = "CASEFLOW_CONTRACT";
+    public const string Conflict = "CASEFLOW_CONFLICT";
+    public const string Functional = "CASEFLOW_FUNCTIONAL";
+
+    /// <summary>Unknown or missing codes map to <see cref="Functional"/>.</summary>
+    public static string ToDataversePrefix(string? code) => code switch
+    {
+        ErrorCodes.InvalidInput or ErrorCodes.PortalAuthNotConfigured => Contract,
+        ErrorCodes.ConcurrencyConflict or ErrorCodes.IdempotencyConflict => Conflict,
+        _ => Functional,
+    };
+
+    /// <summary>
+    /// For example <c>CASEFLOW_CONFLICT: CF_ERR_CONCURRENCY_CONFLICT: ...</c>: the prefix first, so existing
+    /// classifiers keep working, then the domain message, which already starts with its CF_ERR_* code.
+    /// </summary>
+    public static string ToDataverseMessage(CaseFlowDomainException ex)
+    {
+        ArgumentNullException.ThrowIfNull(ex);
+        return $"{ToDataversePrefix(ex.Code)}: {ex.Message}";
+    }
+}
+
 public sealed record ValidationError(string Code, string Field, string Message);
 
 public sealed record ValidationResult(IReadOnlyList<ValidationError> Errors)

@@ -15,3 +15,6 @@ TestResults/
 .env.*
 *.snk
 *.pfx
+
+# DEV test run artifacts (record IDs)
+test_ids_*.json

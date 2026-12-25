@@ -63,7 +63,8 @@ public static class StatusHistoryFactory
             FromStatus = fromStatus,
             ToStatus = toStatus,
             Action = action,
-            Reason = string.IsNullOrWhiteSpace(reason) ? null : reason.Trim(),
+            // '!': net462's IsNullOrWhiteSpace carries no [NotNullWhen] annotation.
+            Reason = string.IsNullOrWhiteSpace(reason) ? null : reason!.Trim(),
             ActorUserId = IsPresent(actorUserId) ? actorUserId : null,
             ActorContactId = IsPresent(actorContactId) ? actorContactId : null,
             ActorChannel = actorChannel,
@@ -77,10 +78,12 @@ public static class StatusHistoryFactory
     /// <summary>For example: <c>CF-000123 · #004 · In Review -> Assigned to Technician</c>.</summary>
     public static string BuildName(Guid requestId, string? requestNumber, int sequence, RequestStatus from, RequestStatus to)
     {
-        var reference = string.IsNullOrWhiteSpace(requestNumber) ? requestId.ToString("D") : requestNumber.Trim();
+        var reference = string.IsNullOrWhiteSpace(requestNumber) ? requestId.ToString("D") : requestNumber!.Trim();
         var suffix = string.Create(CultureInfo.InvariantCulture, $" · #{sequence:D3} · {Label(from)} -> {Label(to)}");
         var available = MaxLengths.HistoryName - suffix.Length;
-        return (reference.Length > available ? reference[..available] : reference) + suffix;
+
+        // Substring rather than a range: net462 has no System.Range.
+        return (reference.Length > available ? reference.Substring(0, available) : reference) + suffix;
     }
 
     /// <summary>English label of the al_requeststatus option, as registered in DEV.</summary>
