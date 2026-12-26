@@ -47,6 +47,39 @@ public enum AssignmentStatus
     Cancelled = 120910003,
 }
 
+/// <summary>Global Choice <c>al_workitemstatus</c>.</summary>
+public enum WorkItemStatus
+{
+    Pending = 120910000,
+    Assigned = 120910001,
+    InProgress = 120910002,
+    Submitted = 120910003,
+    Returned = 120910004,
+    Accepted = 120910005,
+    Cancelled = 120910006,
+}
+
+/// <summary>Global Choice <c>al_reportstatus</c>.</summary>
+public enum WorkReportStatus
+{
+    Draft = 120910000,
+    Submitted = 120910001,
+    Accepted = 120910002,
+    Superseded = 120910003,
+}
+
+/// <summary>
+/// Global Choice <c>al_workresult</c> (column <c>al_result</c>). The values are the contract; the schema labels
+/// are Positive, Negative, Conditional and Inconclusive, in this order.
+/// </summary>
+public enum WorkReportResult
+{
+    Compliant = 120910000,
+    NonCompliant = 120910001,
+    WithObservations = 120910002,
+    Inconclusive = 120910003,
+}
+
 /// <summary>The six "CaseFlow - *" Dataverse security roles. Values are local flags, not Dataverse identifiers.</summary>
 [Flags]
 public enum CaseFlowRole
@@ -82,6 +115,16 @@ public static class CaseFlowRoleNames
     };
 }
 
+/// <summary>Role names checked on the server by the plug-ins (see also <see cref="CaseFlowRoleNames"/>).</summary>
+public static class SecurityRoles
+{
+    /// <summary>Held by the Power Pages application user and the integration identities.</summary>
+    public const string PortalIntegration = CaseFlowRoleNames.PortalIntegration;
+
+    /// <summary>Platform role, accepted by the operations deployed in DEV.</summary>
+    public const string SystemAdministrator = "System Administrator";
+}
+
 public static class CustomApiNames
 {
     public const string TransitionRequestStatus = "al_TransitionRequestStatus";
@@ -89,6 +132,8 @@ public static class CustomApiNames
     public const string SubmitWorkReport = "al_SubmitWorkReport";
     public const string PublishResolution = "al_PublishResolution";
     public const string RequestAdditionalInfo = "al_RequestAdditionalInfo";
+    public const string SubmitInformationResponse = "al_SubmitInformationResponse";
+    public const string ReviewWorkReport = "al_ReviewWorkReport";
 
     /// <summary>
     /// Custom APIs whose own pipeline may write the server-owned al_request columns (US-04.2). Matched against
@@ -111,6 +156,9 @@ public static class Tables
     public const string Assignment = "al_assignment";
     public const string WorkItem = "al_workitem";
     public const string StatusHistory = "al_statushistory";
+    public const string WorkReport = "al_workreport";
+    public const string Resolution = "al_resolution";
+    public const string CommunicationLog = "al_communicationlog";
 }
 
 public static class RequestColumns
@@ -160,6 +208,49 @@ public static class AssignmentColumns
     public const string Sequence = "al_sequence";
 }
 
+public static class WorkItemColumns
+{
+    public const string Id = "al_workitemid";
+    public const string RequestId = "al_requestid";
+    public const string WorkItemStatus = "al_workitemstatus";
+    public const string AssignedOn = "al_assignedon";
+    public const string StartedOn = "al_startedon";
+    public const string SubmittedOn = "al_submittedon";
+}
+
+public static class WorkReportColumns
+{
+    public const string Id = "al_workreportid";
+    public const string WorkItemId = "al_workitemid";
+    public const string ReportStatus = "al_reportstatus";
+    public const string VersionNumber = "al_versionnumber";
+    public const string ClientOperationId = "al_clientoperationid";
+    public const string Result = "al_result";
+    public const string Summary = "al_summary";
+    public const string Findings = "al_findings";
+    public const string AuthorUserId = "al_authoruserid";
+    public const string SupersedesReportId = "al_supersedesreportid";
+    public const string SubmittedOn = "al_submittedon";
+}
+
+public static class ResolutionColumns
+{
+    public const string Id = "al_resolutionid";
+    public const string RequestId = "al_requestid";
+    public const string IsCurrent = "al_iscurrent";
+    public const string IsPublished = "al_ispublished";
+}
+
+public static class CommunicationLogColumns
+{
+    public const string Id = "al_communicationlogid";
+    public const string RequestId = "al_requestid";
+    public const string IdempotencyKey = "al_idempotencykey";
+
+    /// <summary>Prefix of the key written when the resolution is communicated to the applicant (US-05.4).</summary>
+    public const string ResolvedKeyPrefix = "RESOLVED|";
+}
+
 public static class StatusHistoryColumns
 {
     public const string Id = "al_statushistoryid";
@@ -185,5 +276,7 @@ public static class MaxLengths
     public const int Action = 100;
     public const int CorrelationId = 100;
     public const int OperationKey = 200;
+    public const int ClientOperationId = 100;
+    public const int AssignmentName = 150;
     public const int Reason = 4000;
 }

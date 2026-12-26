@@ -23,11 +23,13 @@ public sealed class CaseFlowDomainException(string code, string message) : Excep
 
 /// <summary>
 /// Maps CF_ERR_* codes to the message prefixes deployed in DEV by al_AssignCaseWork (US-04.3) and
-/// classified by the EPIC 05 flows: CASEFLOW_CONTRACT, CASEFLOW_CONFLICT or CASEFLOW_FUNCTIONAL.
+/// classified by the EPIC 05 flows: CASEFLOW_CONTRACT, CASEFLOW_AUTHORIZATION, CASEFLOW_CONFLICT or
+/// CASEFLOW_FUNCTIONAL.
 /// </summary>
 public static class ErrorCategoryMapper
 {
     public const string Contract = "CASEFLOW_CONTRACT";
+    public const string Authorization = "CASEFLOW_AUTHORIZATION";
     public const string Conflict = "CASEFLOW_CONFLICT";
     public const string Functional = "CASEFLOW_FUNCTIONAL";
 
@@ -35,6 +37,7 @@ public static class ErrorCategoryMapper
     public static string ToDataversePrefix(string? code) => code switch
     {
         ErrorCodes.InvalidInput or ErrorCodes.PortalAuthNotConfigured => Contract,
+        ErrorCodes.Unauthorized => Authorization,
         ErrorCodes.ConcurrencyConflict or ErrorCodes.IdempotencyConflict => Conflict,
         _ => Functional,
     };

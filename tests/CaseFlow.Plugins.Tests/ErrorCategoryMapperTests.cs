@@ -6,7 +6,7 @@ namespace CaseFlow.Plugins.Tests;
 
 public class ErrorCategoryMapperTests
 {
-    // Expected mapping transcribed from CF-D1-002 Phase A, independently of the implementation.
+    // Expected mapping transcribed from CF-D1-002 Phase A and CF-FIX-04 (CASEFLOW_AUTHORIZATION), independently of the implementation.
     public static TheoryData<string, string> Mappings => new()
     {
         { "CF_ERR_INVALID_INPUT", "CASEFLOW_CONTRACT" },
@@ -14,7 +14,7 @@ public class ErrorCategoryMapperTests
         { "CF_ERR_CONCURRENCY_CONFLICT", "CASEFLOW_CONFLICT" },
         { "CF_ERR_IDEMPOTENCY_CONFLICT", "CASEFLOW_CONFLICT" },
         { "CF_ERR_INVALID_TRANSITION", "CASEFLOW_FUNCTIONAL" },
-        { "CF_ERR_UNAUTHORIZED", "CASEFLOW_FUNCTIONAL" },
+        { "CF_ERR_UNAUTHORIZED", "CASEFLOW_AUTHORIZATION" },
         { "CF_ERR_PRECONDITION_FAILED", "CASEFLOW_FUNCTIONAL" },
     };
 
@@ -48,6 +48,7 @@ public class ErrorCategoryMapperTests
     public void Prefixes_match_the_deployed_al_AssignCaseWork_categories()
     {
         Assert.Equal("CASEFLOW_CONTRACT", ErrorCategoryMapper.Contract);
+        Assert.Equal("CASEFLOW_AUTHORIZATION", ErrorCategoryMapper.Authorization);
         Assert.Equal("CASEFLOW_CONFLICT", ErrorCategoryMapper.Conflict);
         Assert.Equal("CASEFLOW_FUNCTIONAL", ErrorCategoryMapper.Functional);
     }

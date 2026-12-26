@@ -7,7 +7,7 @@
     <TargetFramework>net462</TargetFramework>
     <LangVersion>latest</LangVersion>
     <ImplicitUsings>enable</ImplicitUsings>
-    <!-- Disabled so the verbatim DEV sources (PluginBase.cs, AssignCaseWork.cs) compile unchanged. -->
+    <!-- Disabled because the SDK is not annotated and PluginBase.cs comes from the DEV source. -->
     <Nullable>disable</Nullable>
     <!-- CS8632: the linked Domain sources carry nullable annotations; they are checked by the Domain project build. -->
     <NoWarn>$(NoWarn);CS8632</NoWarn>
@@ -17,7 +17,7 @@
     <AssemblyVersion>1.0.0.0</AssemblyVersion>
     <FileVersion>1.0.0.0</FileVersion>
     <Authors>Allsetic</Authors>
-    <Description>CaseFlow server-side operations (al_AssignCaseWork US-04.3, al_TransitionRequestStatus US-04.1/US-04.6, al_request validation US-04.2).</Description>
+    <Description>CaseFlow server-side operations (al_AssignCaseWork US-04.3, al_TransitionRequestStatus US-04.1/US-04.6, al_SubmitWorkReport US-04.4, al_request validation US-04.2).</Description>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <IsPackable>false</IsPackable>
 

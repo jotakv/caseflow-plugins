@@ -1,34 +1,51 @@
-using System.Globalization;
-using System.ServiceModel;
 using CaseFlow.Plugins.Domain;
 using Microsoft.Xrm.Sdk;
-using Microsoft.Xrm.Sdk.Messages;
 using Microsoft.Xrm.Sdk.Query;
+using static CaseFlow.Plugins.Common;
 
 namespace CaseFlow.Plugins
 {
     /// <summary>
     /// Main operation of the unbound Custom API al_TransitionRequestStatus (US-04.1 + US-04.6).
     ///
-    /// The decision is taken by <see cref="RequestTransitionEngine"/>; this adapter only reads the server context,
-    /// verifies the preconditions it can see, and writes, inside the Custom API transaction:
-    ///  - al_request with ConcurrencyBehavior.IfRowVersionMatches (ExpectedRowVersion or the RowVersion read here);
-    ///  - one al_statushistory row from <see cref="StatusHistoryFactory"/>.
-    /// A replay of the same OperationKey writes nothing and returns the persisted history row (WasDuplicate).
-    /// Refusals surface as InvalidPluginExecutionException "CASEFLOW_{CATEGORY}: CF_ERR_*: ..." so Dataverse
-    /// rolls back both writes.
+    /// Order: contract, caller authorization, request row lock, replay check and re-read, business rules, writes. After
+    /// authorization everything runs with the elevated service and records InitiatingUserId as the actor, so no role
+    /// needs Write on al_request or Create on al_statushistory (F-02).
+    ///  - Direct transitions: Submit, StartReview, MoveToFinalDecision, StartWork, ResumeWork, Close. The others of the
+    ///    matrix (<see cref="RequestTransitionEngine.Rules"/>) are refused with the name of the API that owns them.
+    ///  - Idempotent by OperationKey: the same key with the same request, target and action returns the persisted result
+    ///    (WasDuplicate = true) and changes nothing; the same key with anything else is a conflict.
+    ///  - Optional ExpectedRowVersion: optimistic concurrency against al_request.
+    ///  - StartWork / ResumeWork: see <see cref="WorkItemStartPolicy"/>. If the request is already In Progress only the
+    ///    work item moves, without al_statushistory (StatusHistoryId = empty GUID).
+    ///  - The Power Pages channel is blocked until the session-to-contact mechanism is agreed (KB-Q07).
     /// </summary>
     public class TransitionRequestStatus : PluginBase
     {
         public const string MessageName = CustomApiNames.TransitionRequestStatus;
 
-        /// <summary>Server-side marker set only around the al_request write.</summary>
-        public const string TrustedCustomApiVariable = "CaseFlow.TrustedCustomApi";
+        /// <summary>Transitions that belong to a composite operation.</summary>
+        private static readonly Dictionary<string, string> OwningApi = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [TransitionActions.AssignOfficer] = CustomApiNames.AssignCaseWork,
+            [TransitionActions.AssignTechnician] = CustomApiNames.AssignCaseWork,
+            [TransitionActions.RequestInformation] = CustomApiNames.RequestAdditionalInfo,
+            [TransitionActions.SubmitInformationResponse] = CustomApiNames.SubmitInformationResponse,
+            [TransitionActions.SubmitReport] = CustomApiNames.SubmitWorkReport,
+            [TransitionActions.ReturnToTechnician] = CustomApiNames.ReviewWorkReport,
+            [TransitionActions.AcceptWork] = CustomApiNames.ReviewWorkReport,
+            [TransitionActions.Approve] = CustomApiNames.PublishResolution,
+            [TransitionActions.Reject] = CustomApiNames.PublishResolution,
+        };
 
-        /// <summary>OrganizationServiceFault.ErrorCode for ConcurrencyVersionMismatch.</summary>
-        private const int ConcurrencyVersionMismatch = unchecked((int)0x80060882);
+        private static readonly string[] SubmitRoles =
+            { SecurityRoles.SystemAdministrator, CaseFlowRoleNames.Officer, CaseFlowRoleNames.Administrator };
 
-        private const string VersionNumber = "versionnumber";
+        private static readonly string[] CloseRoles =
+        {
+            SecurityRoles.SystemAdministrator, CaseFlowRoleNames.Officer, CaseFlowRoleNames.Approver,
+            CaseFlowRoleNames.Administrator, SecurityRoles.PortalIntegration,
+        };
 
         public TransitionRequestStatus(string unsecureConfiguration, string secureConfiguration)
             : base(typeof(TransitionRequestStatus))
@@ -38,412 +55,333 @@ namespace CaseFlow.Plugins
         protected override void ExecuteDataversePlugin(ILocalPluginContext local)
         {
             if (local == null) throw new ArgumentNullException(nameof(local));
-
-            try
-            {
-                Run(local);
-            }
-            catch (CaseFlowDomainException ex)
-            {
-                local.Trace($"al_TransitionRequestStatus refused: {ex.Code}");
-                throw new InvalidPluginExecutionException(OperationStatus.Failed, ErrorCategoryMapper.ToDataverseMessage(ex));
-            }
-        }
-
-        private static void Run(ILocalPluginContext local)
-        {
             var ctx = local.PluginExecutionContext;
-            var svc = local.PluginUserService; // writes run as the caller: Dataverse security applies
-            var caller = local.InitiatingUserService;
-            var system = local.OrgSvcFactory.CreateOrganizationService(null); // identity and cross-request lookups only
-            var actorId = ctx.InitiatingUserId;
+            var sys = local.OrgSvcFactory.CreateOrganizationService(null);
+            var actor = ctx.InitiatingUserId;
 
-            var command = ReadCommand(ctx.InputParameters, ctx.CorrelationId);
-            local.Trace($"al_TransitionRequestStatus request={command.RequestId} action={command.Action} target={(int)command.TargetStatus} correlation={command.CorrelationId}");
+            // ---- 1. Contract
+            var command = Command.Read(ctx);
+            local.Trace($"al_TransitionRequestStatus request={command.RequestId} target={(int)command.Target} action={command.Action} channel={(int)command.Channel} workitem={command.WorkItemId} key={command.OperationKey} correlation={command.CorrelationId}");
 
-            // ---- al_request as visible to the caller (access check) and active
-            var request = FindActiveRequest(caller, command.RequestId)
-                ?? throw new CaseFlowDomainException(ErrorCodes.PreconditionFailed, "The request is not active or not accessible.");
-            var status = request.GetAttributeValue<OptionSetValue>(RequestColumns.RequestStatus)
+            // ---- 2. Authorization, before the lock and before a replay can reveal anything
+            Authorize(sys, actor, command);
+            var request = FindRequest(sys, command.RequestId);
+            if (IsAuthorizedByRole(command.Action)) RequireRequestWriteAccess(sys, actor, command.RequestId);
+
+            // ---- 3. Lock (a retry with an obsolete row version must still get its result, so look for it first)
+            if (TryReturnDuplicate(sys, ctx, command)) return;
+            LockRequest(sys, request, command.ExpectedRowVersion);
+
+            // ---- 4. Current state. The assignment may have changed hands while waiting for the lock
+            if (TryReturnDuplicate(sys, ctx, command)) return;
+            request = FindRequest(sys, command.RequestId);
+            var workItems = Authorize(sys, actor, command);
+            var from = Choice<RequestStatus>(request, RequestColumns.RequestStatus)
                 ?? throw new CaseFlowDomainException(ErrorCodes.PreconditionFailed, "The request has no status.");
-            var rowVersion = RowVersionOf(request)
-                ?? throw new CaseFlowDomainException(ErrorCodes.PreconditionFailed, "The request has no RowVersion.");
 
-            var snapshot = new RequestSnapshot
+            // ---- 5. Business rules and 6. writes
+            var now = DateTime.UtcNow;
+            var update = new Entity(Tables.Request, command.RequestId)
             {
-                RequestId = request.Id,
-                RequestNumber = request.GetAttributeValue<string>(RequestColumns.RequestNumber),
-                Status = (RequestStatus)status.Value,
-                StateCode = request.GetAttributeValue<OptionSetValue>("statecode")?.Value ?? 0,
-                RowVersion = rowVersion,
-                ApplicantContactId = request.GetAttributeValue<EntityReference>(RequestColumns.ApplicantContactId)?.Id,
-                ReceivedOn = request.GetAttributeValue<DateTime?>(RequestColumns.ReceivedOn),
-                SubmittedOn = request.GetAttributeValue<DateTime?>(RequestColumns.SubmittedOn),
-                LastHistorySequence = LastHistorySequence(svc, request.Id),
+                [RequestColumns.RequestStatus] = new OptionSetValue((int)command.Target),
+                [RequestColumns.LastStatusChangedOn] = now,
             };
 
-            // ---- Actor: roles and teams from the server, never from parameters. Portal identity stays null (KB-Q07).
-            var teams = TeamsOf(system, actorId);
-            var assignments = ActiveAssignments(svc, request.Id);
-            var rule = RequestTransitionEngine.Rules.FirstOrDefault(r => r.Action == command.Action);
-            var actor = new ActorContext
+            if (WorkItemStartPolicy.AppliesTo(command.Action))
             {
-                UserId = actorId,
-                Roles = RolesOf(system, actorId),
-                HasRequestAccess = true,
-                HasActiveAssignment = rule != null && rule.RequiresActorAssignment
-                    && HoldsAssignment(assignments, RequiredAssignmentRole(rule), actorId, teams),
-                VerifiedContactId = null,
-            };
-
-            var requestType = FindRequestType(svc, request.GetAttributeValue<EntityReference>(RequestColumns.RequestTypeId));
-            var utcNow = DateTime.UtcNow;
-
-            var context = new TransitionContext
+                var plan = StartWorkItems(sys, command, from, workItems, now);
+                if (plan.WorkItemOnly)
+                {
+                    local.Trace($"{command.Action}: request already In Progress, moved {plan.WorkItemsToStart.Count} work item(s) only.");
+                    SetOutputs(ctx, from, from, plan.WasDuplicate, Guid.Empty, CurrentRowVersion(sys, command.RequestId));
+                    return;
+                }
+            }
+            else
             {
-                Request = snapshot,
-                Actor = actor,
-                UtcNow = utcNow,
-                SatisfiedPreconditions = VerifyPreconditions(request, requestType, assignments, command.ActorChannel, utcNow),
-                WorkReportAuthorUserId = null, // al_workreport is owned by US-04.4; rows 10 and 12 stay refused here
-                RecordedOperations = RecordedOperations(system, command.OperationKey),
-            };
-
-            var result = RequestTransitionEngine.Execute(command, context);
-
-            if (result.IdempotentReplay)
-            {
-                local.Trace("OperationKey already applied, returning the persisted history row (WasDuplicate).");
-                SetOutputs(ctx, request.Id, result, result.HistoryEntry.StatusHistoryId ?? Guid.Empty, rowVersion);
-                return;
+                if (!command.Rule.FromStatuses.Contains(from))
+                    Fail("FUNCTIONAL", $"Transition '{command.Action}' is not valid from status {(int)from}.");
+                ValidatePreconditions(sys, command.Action, request, update, now);
             }
 
-            ApplyUpdate(ctx, svc, request.Id, result);
-            var historyId = svc.Create(ToHistoryEntity(result.HistoryEntry));
-            var currentRowVersion = RowVersionOf(svc.Retrieve(Tables.Request, request.Id, new ColumnSet(VersionNumber)));
+            sys.Update(update);
+            var historyId = WriteStatusHistory(sys, request, from, command.Target, command.Action, command.Reason, command.Channel,
+                actor, command.OperationKey, command.CorrelationId, now);
 
-            local.Trace($"Transition applied, history={historyId}");
-            SetOutputs(ctx, request.Id, result, historyId, currentRowVersion);
+            local.Trace($"Transition {(int)from} -> {(int)command.Target} done, history={historyId}");
+            SetOutputs(ctx, from, command.Target, false, historyId, CurrentRowVersion(sys, command.RequestId));
         }
 
-        // ---- Writes
+        // ---- Authorization
 
-        private static void ApplyUpdate(IPluginExecutionContext ctx, IOrganizationService svc, Guid requestId, TransitionResult result)
+        private static bool IsAuthorizedByRole(string action) => action == TransitionActions.Submit || action == TransitionActions.Close;
+
+        /// <summary>Refuses an unauthorized actor. For StartWork / ResumeWork returns the work items the actor may start.</summary>
+        private static IReadOnlyList<Guid> Authorize(IOrganizationService sys, Guid actor, Command command)
         {
-            var target = new Entity(Tables.Request, requestId) { RowVersion = result.RequiredRowVersion };
-            foreach (var column in result.Updates.ToAttributes())
+            switch (command.Action)
             {
-                target[column.Key] = column.Key == RequestColumns.RequestStatus
-                    ? new OptionSetValue((int)column.Value)
-                    : column.Value;
+                case TransitionActions.Submit:
+                    if (!HasAnyRole(sys, actor, SubmitRoles))
+                        Fail("AUTHORIZATION", "Only an authorized officer can submit on behalf of the applicant.");
+                    break;
+
+                case TransitionActions.Close:
+                    if (!HasAnyRole(sys, actor, CloseRoles))
+                        Fail("AUTHORIZATION", "Only an officer, approver or integration identity can close a request.");
+                    break;
+
+                case TransitionActions.StartReview:
+                case TransitionActions.MoveToFinalDecision:
+                    if (!ActiveAssignments(sys, command.RequestId, AssignmentRole.Officer).Any(a => IsAssignee(sys, actor, a)))
+                        Fail("AUTHORIZATION", "Only the assigned officer (user or team member) can perform this transition.");
+                    break;
+
+                case TransitionActions.StartWork:
+                case TransitionActions.ResumeWork:
+                    var assigned = ActiveAssignments(sys, command.RequestId, AssignmentRole.Technician)
+                        .Where(a => a.GetAttributeValue<EntityReference>(AssignmentColumns.WorkItemId) != null && IsAssignee(sys, actor, a))
+                        .Select(a => a.GetAttributeValue<EntityReference>(AssignmentColumns.WorkItemId).Id);
+                    return WorkItemStartPolicy.SelectAuthorized(assigned, command.WorkItemId);
+
+                default: // fail closed: a new direct transition needs its own rule here
+                    Fail("AUTHORIZATION", "The caller is not authorized for this transition.");
+                    break;
             }
 
-            var update = new UpdateRequest { Target = target, ConcurrencyBehavior = ConcurrencyBehavior.IfRowVersionMatches };
+            return Array.Empty<Guid>();
+        }
 
-            ctx.SharedVariables[TrustedCustomApiVariable] = true;
-            try
+        // ---- Work items
+
+        private static WorkItemStartPlan StartWorkItems(
+            IOrganizationService sys, Command command, RequestStatus from, IReadOnlyList<Guid> authorized, DateTime now)
+        {
+            var rows = authorized
+                .Select(id => FindActive(sys, Tables.WorkItem, WorkItemColumns.Id, id, WorkItemColumns.WorkItemStatus, WorkItemColumns.StartedOn))
+                .Where(row => row != null)
+                .ToDictionary(row => row.Id);
+            var plan = WorkItemStartPolicy.Plan(command.Action, from, command.WorkItemId,
+                rows.Values.Select(row => new AssignedWorkItem(row.Id, Choice<WorkItemStatus>(row, WorkItemColumns.WorkItemStatus))).ToList());
+
+            foreach (var id in plan.WorkItemsToStart)
             {
-                svc.Execute(update);
+                var update = new Entity(Tables.WorkItem, id)
+                {
+                    [WorkItemColumns.WorkItemStatus] = new OptionSetValue((int)WorkItemStatus.InProgress),
+                };
+                if (rows[id].GetAttributeValue<DateTime?>(WorkItemColumns.StartedOn) == null) update[WorkItemColumns.StartedOn] = now;
+                sys.Update(update);
             }
-            catch (FaultException<OrganizationServiceFault> fault) when (fault.Detail != null && fault.Detail.ErrorCode == ConcurrencyVersionMismatch)
+
+            return plan;
+        }
+
+        // ---- Preconditions of the other direct transitions
+
+        private static void ValidatePreconditions(IOrganizationService sys, string action, Entity request, Entity update, DateTime now)
+        {
+            switch (action)
             {
-                throw new CaseFlowDomainException(ErrorCodes.ConcurrencyConflict, "The request changed since it was read. Reload it and retry.");
-            }
-            finally
-            {
-                ctx.SharedVariables.Remove(TrustedCustomApiVariable);
+                case TransitionActions.Submit:
+                    ValidateSubmit(sys, request, now);
+                    if (request.GetAttributeValue<DateTime?>(RequestColumns.SubmittedOn) == null) update[RequestColumns.SubmittedOn] = now;
+                    break;
+                case TransitionActions.MoveToFinalDecision:
+                    ValidateFinalDecision(sys, request);
+                    break;
+                case TransitionActions.Close:
+                    ValidateClose(sys, request.Id);
+                    update[RequestColumns.ClosedOn] = now;
+                    break;
             }
         }
 
-        private static Entity ToHistoryEntity(StatusHistoryEntry entry)
+        private static void ValidateSubmit(IOrganizationService sys, Entity request, DateTime now)
         {
-            var history = new Entity(Tables.StatusHistory)
-            {
-                [StatusHistoryColumns.Name] = entry.Name,
-                [StatusHistoryColumns.RequestId] = new EntityReference(Tables.Request, entry.RequestId),
-                [StatusHistoryColumns.FromStatus] = new OptionSetValue((int)entry.FromStatus),
-                [StatusHistoryColumns.ToStatus] = new OptionSetValue((int)entry.ToStatus),
-                [StatusHistoryColumns.Action] = entry.Action,
-                [StatusHistoryColumns.ActorChannel] = new OptionSetValue((int)entry.ActorChannel),
-                [StatusHistoryColumns.ChangedOn] = entry.ChangedOnUtc,
-                [StatusHistoryColumns.Sequence] = entry.Sequence,
-                [StatusHistoryColumns.OperationKey] = entry.OperationKey,
-            };
-            if (entry.Reason != null) history[StatusHistoryColumns.Reason] = entry.Reason;
-            if (entry.CorrelationId != null) history[StatusHistoryColumns.CorrelationId] = entry.CorrelationId;
-            if (entry.ActorUserId is Guid userId) history[StatusHistoryColumns.ActorUserId] = new EntityReference("systemuser", userId);
-            if (entry.ActorContactId is Guid contactId) history[StatusHistoryColumns.ActorContactId] = new EntityReference("contact", contactId);
-            return history;
+            if (request.GetAttributeValue<EntityReference>(RequestColumns.ApplicantContactId) == null) Fail("FUNCTIONAL", "The request has no applicant contact.");
+            if (string.IsNullOrWhiteSpace(request.GetAttributeValue<string>(RequestColumns.Name))) Fail("FUNCTIONAL", "The request has no subject.");
+            if (string.IsNullOrWhiteSpace(request.GetAttributeValue<string>(RequestColumns.Description))) Fail("FUNCTIONAL", "The request has no description.");
+            if (request.GetAttributeValue<OptionSetValue>(RequestColumns.Priority) == null) Fail("FUNCTIONAL", "The request has no priority.");
+            if (request.GetAttributeValue<OptionSetValue>(RequestColumns.SourceChannel) == null) Fail("FUNCTIONAL", "The request has no source channel.");
+            var typeRef = request.GetAttributeValue<EntityReference>(RequestColumns.RequestTypeId);
+            if (typeRef == null) Fail("FUNCTIONAL", "The request has no request type.");
+            var type = FindActive(sys, Tables.RequestType, RequestTypeColumns.Id, typeRef.Id,
+                RequestTypeColumns.IsActive, RequestTypeColumns.ValidFrom, RequestTypeColumns.ValidTo);
+            if (type == null || !type.GetAttributeValue<bool>(RequestTypeColumns.IsActive)) Fail("FUNCTIONAL", "The request type is not active.");
+
+            // DateOnly columns: both boundary days are valid, as in RequestValidationRules.
+            var validFrom = type.GetAttributeValue<DateTime?>(RequestTypeColumns.ValidFrom);
+            var validTo = type.GetAttributeValue<DateTime?>(RequestTypeColumns.ValidTo);
+            if ((validFrom != null && validFrom.Value.Date > now.Date) || (validTo != null && validTo.Value.Date < now.Date))
+                Fail("FUNCTIONAL", "The request type is not valid today.");
         }
 
-        private static void SetOutputs(IPluginExecutionContext ctx, Guid requestId, TransitionResult result, Guid historyId, string currentRowVersion)
+        private static void ValidateFinalDecision(IOrganizationService sys, Entity request)
         {
-            // Names from US-04.1 section 3.2 (Gate 0 G0-04 plus the additive RequestId / CurrentRowVersion).
-            ctx.OutputParameters["Success"] = true;
-            ctx.OutputParameters["RequestId"] = requestId;
-            ctx.OutputParameters["PreviousStatus"] = (int)result.PreviousStatus;
-            ctx.OutputParameters["CurrentStatus"] = (int)result.CurrentStatus;
-            ctx.OutputParameters["WasDuplicate"] = result.IdempotentReplay;
-            ctx.OutputParameters["StatusHistoryId"] = historyId;
-            ctx.OutputParameters["CurrentRowVersion"] = currentRowVersion;
-        }
+            var typeRef = request.GetAttributeValue<EntityReference>(RequestColumns.RequestTypeId);
+            var type = typeRef == null
+                ? null
+                : FindActive(sys, Tables.RequestType, RequestTypeColumns.Id, typeRef.Id, RequestTypeColumns.RequiresTechnicalWork);
+            if (type != null && !type.GetAttributeValue<bool>(RequestTypeColumns.RequiresTechnicalWork)) return;
 
-        // ---- Reads
-
-        private static Entity FindActiveRequest(IOrganizationService svc, Guid requestId)
-        {
-            return svc.RetrieveMultiple(new QueryExpression(Tables.Request)
+            var statuses = sys.RetrieveMultiple(new QueryExpression(Tables.WorkItem)
             {
-                ColumnSet = new ColumnSet(
-                    RequestColumns.RequestStatus, RequestColumns.RequestNumber, RequestColumns.Name, RequestColumns.Description,
-                    RequestColumns.RequestTypeId, RequestColumns.ApplicantContactId, RequestColumns.SourceChannel,
-                    RequestColumns.Priority, RequestColumns.ReceivedOn, RequestColumns.SubmittedOn, "statecode", VersionNumber),
+                ColumnSet = new ColumnSet(WorkItemColumns.WorkItemStatus),
                 Criteria =
                 {
                     Conditions =
                     {
-                        new ConditionExpression(RequestColumns.Id, ConditionOperator.Equal, requestId),
+                        new ConditionExpression(WorkItemColumns.RequestId, ConditionOperator.Equal, request.Id),
+                        new ConditionExpression("statecode", ConditionOperator.Equal, 0),
+                    },
+                },
+            }).Entities
+                .Select(w => Choice<WorkItemStatus>(w, WorkItemColumns.WorkItemStatus))
+                .Where(s => s != WorkItemStatus.Cancelled)
+                .ToList();
+            if (statuses.Count == 0 || statuses.Any(s => s != WorkItemStatus.Accepted))
+                Fail("FUNCTIONAL", "The request type requires technical work: every work item must be Accepted before the final decision.");
+        }
+
+        /// <summary>Read with the elevated service: the Approver role cannot read al_communicationlog (F-04).</summary>
+        private static void ValidateClose(IOrganizationService sys, Guid requestId)
+        {
+            var resolutions = sys.RetrieveMultiple(new QueryExpression(Tables.Resolution)
+            {
+                ColumnSet = new ColumnSet(ResolutionColumns.Id),
+                Criteria =
+                {
+                    Conditions =
+                    {
+                        new ConditionExpression(ResolutionColumns.RequestId, ConditionOperator.Equal, requestId),
+                        new ConditionExpression(ResolutionColumns.IsCurrent, ConditionOperator.Equal, true),
+                        new ConditionExpression(ResolutionColumns.IsPublished, ConditionOperator.Equal, true),
                         new ConditionExpression("statecode", ConditionOperator.Equal, 0),
                     },
                 },
                 TopCount = 1,
-            }).Entities.FirstOrDefault();
-        }
-
-        private static Entity FindRequestType(IOrganizationService svc, EntityReference requestType)
-        {
-            if (requestType == null || requestType.Id == Guid.Empty) return null;
-            return svc.RetrieveMultiple(new QueryExpression(Tables.RequestType)
-            {
-                ColumnSet = new ColumnSet(
-                    RequestTypeColumns.IsActive, RequestTypeColumns.PortalEnabled, RequestTypeColumns.ValidFrom,
-                    RequestTypeColumns.ValidTo, RequestTypeColumns.RequiresTechnicalWork, RequestTypeColumns.AllowsAdditionalInfo,
-                    "statecode"),
-                Criteria = { Conditions = { new ConditionExpression(RequestTypeColumns.Id, ConditionOperator.Equal, requestType.Id) } },
-                TopCount = 1,
-            }).Entities.FirstOrDefault();
-        }
-
-        private static int LastHistorySequence(IOrganizationService svc, Guid requestId)
-        {
-            var query = new QueryExpression(Tables.StatusHistory)
-            {
-                ColumnSet = new ColumnSet(StatusHistoryColumns.Sequence),
-                Criteria = { Conditions = { new ConditionExpression(StatusHistoryColumns.RequestId, ConditionOperator.Equal, requestId) } },
-                TopCount = 1,
-            };
-            query.AddOrder(StatusHistoryColumns.Sequence, OrderType.Descending);
-            return svc.RetrieveMultiple(query).Entities.FirstOrDefault()?.GetAttributeValue<int?>(StatusHistoryColumns.Sequence) ?? 0;
-        }
-
-        private static IReadOnlyCollection<StatusHistoryEntry> RecordedOperations(IOrganizationService svc, string operationKey)
-        {
-            // Across all requests, so that reuse of a key against another request is detected (IdempotencyConflict).
-            return svc.RetrieveMultiple(new QueryExpression(Tables.StatusHistory)
-            {
-                ColumnSet = new ColumnSet(
-                    StatusHistoryColumns.Name, StatusHistoryColumns.RequestId, StatusHistoryColumns.FromStatus,
-                    StatusHistoryColumns.ToStatus, StatusHistoryColumns.Action, StatusHistoryColumns.Reason,
-                    StatusHistoryColumns.ActorUserId, StatusHistoryColumns.ActorContactId, StatusHistoryColumns.ActorChannel,
-                    StatusHistoryColumns.ChangedOn, StatusHistoryColumns.Sequence, StatusHistoryColumns.CorrelationId,
-                    StatusHistoryColumns.OperationKey),
-                Criteria = { Conditions = { new ConditionExpression(StatusHistoryColumns.OperationKey, ConditionOperator.Equal, operationKey) } },
-                TopCount = 5,
-            }).Entities.Select(ToHistoryEntry).ToArray();
-        }
-
-        private static StatusHistoryEntry ToHistoryEntry(Entity row)
-        {
-            return new StatusHistoryEntry
-            {
-                StatusHistoryId = row.Id,
-                Name = row.GetAttributeValue<string>(StatusHistoryColumns.Name) ?? string.Empty,
-                RequestId = row.GetAttributeValue<EntityReference>(StatusHistoryColumns.RequestId)?.Id ?? Guid.Empty,
-                FromStatus = (RequestStatus)(row.GetAttributeValue<OptionSetValue>(StatusHistoryColumns.FromStatus)?.Value ?? 0),
-                ToStatus = (RequestStatus)(row.GetAttributeValue<OptionSetValue>(StatusHistoryColumns.ToStatus)?.Value ?? 0),
-                Action = row.GetAttributeValue<string>(StatusHistoryColumns.Action) ?? string.Empty,
-                Reason = row.GetAttributeValue<string>(StatusHistoryColumns.Reason),
-                ActorUserId = row.GetAttributeValue<EntityReference>(StatusHistoryColumns.ActorUserId)?.Id,
-                ActorContactId = row.GetAttributeValue<EntityReference>(StatusHistoryColumns.ActorContactId)?.Id,
-                ActorChannel = (ActorChannel)(row.GetAttributeValue<OptionSetValue>(StatusHistoryColumns.ActorChannel)?.Value ?? 0),
-                ChangedOnUtc = DateTime.SpecifyKind(row.GetAttributeValue<DateTime?>(StatusHistoryColumns.ChangedOn) ?? DateTime.MinValue, DateTimeKind.Utc),
-                Sequence = row.GetAttributeValue<int?>(StatusHistoryColumns.Sequence) ?? 0,
-                CorrelationId = row.GetAttributeValue<string>(StatusHistoryColumns.CorrelationId),
-                OperationKey = row.GetAttributeValue<string>(StatusHistoryColumns.OperationKey) ?? string.Empty,
-            };
-        }
-
-        private static CaseFlowRole RolesOf(IOrganizationService svc, Guid userId)
-        {
-            var direct = new QueryExpression("role") { ColumnSet = new ColumnSet("name"), Distinct = true };
-            direct.AddLink("systemuserroles", "roleid", "roleid")
-                .LinkCriteria.AddCondition("systemuserid", ConditionOperator.Equal, userId);
-
-            var viaTeams = new QueryExpression("role") { ColumnSet = new ColumnSet("name"), Distinct = true };
-            viaTeams.AddLink("teamroles", "roleid", "roleid")
-                .AddLink("teammembership", "teamid", "teamid")
-                .LinkCriteria.AddCondition("systemuserid", ConditionOperator.Equal, userId);
-
-            return svc.RetrieveMultiple(direct).Entities
-                .Concat(svc.RetrieveMultiple(viaTeams).Entities)
-                .Select(r => CaseFlowRoleNames.Parse(r.GetAttributeValue<string>("name")))
-                .Aggregate(CaseFlowRole.None, (all, role) => all | role);
-        }
-
-        private static HashSet<Guid> TeamsOf(IOrganizationService svc, Guid userId)
-        {
-            var memberships = svc.RetrieveMultiple(new QueryExpression("teammembership")
-            {
-                ColumnSet = new ColumnSet("teamid"),
-                Criteria = { Conditions = { new ConditionExpression("systemuserid", ConditionOperator.Equal, userId) } },
             }).Entities;
-            return new HashSet<Guid>(memberships.Select(m => m.GetAttributeValue<Guid>("teamid")));
-        }
+            if (resolutions.Count == 0) Fail("FUNCTIONAL", "The request has no current published resolution.");
 
-        private static IReadOnlyList<Entity> ActiveAssignments(IOrganizationService svc, Guid requestId)
-        {
-            return svc.RetrieveMultiple(new QueryExpression(Tables.Assignment)
+            var communications = sys.RetrieveMultiple(new QueryExpression(Tables.CommunicationLog)
             {
-                ColumnSet = new ColumnSet(
-                    AssignmentColumns.AssignmentRole, AssignmentColumns.AssigneeUserId,
-                    AssignmentColumns.AssigneeTeamId, AssignmentColumns.WorkItemId),
+                ColumnSet = new ColumnSet(CommunicationLogColumns.Id),
                 Criteria =
                 {
                     Conditions =
                     {
-                        new ConditionExpression(AssignmentColumns.RequestId, ConditionOperator.Equal, requestId),
-                        new ConditionExpression(AssignmentColumns.AssignmentStatus, ConditionOperator.Equal, (int)AssignmentStatus.Active),
+                        new ConditionExpression(CommunicationLogColumns.RequestId, ConditionOperator.Equal, requestId),
+                        new ConditionExpression(CommunicationLogColumns.IdempotencyKey, ConditionOperator.BeginsWith, CommunicationLogColumns.ResolvedKeyPrefix),
                     },
                 },
-            }).Entities.ToList();
+                TopCount = 1,
+            }).Entities;
+            if (communications.Count == 0) Fail("FUNCTIONAL", "The resolution communication has not been registered yet (al_communicationlog).");
         }
 
-        // ---- Preconditions the adapter can verify from al_request, al_requesttype and al_assignment.
-        // Flags owned by other operations (information requests, work reports, reviews, resolutions,
-        // communications, close policy) are never reported here, so the engine refuses those rows (fail-closed).
+        // ---- Shared reads and outputs
 
-        private static TransitionPreconditions VerifyPreconditions(
-            Entity request, Entity requestType, IReadOnlyList<Entity> assignments, ActorChannel channel, DateTime utcNow)
+        private static Entity FindRequest(IOrganizationService sys, Guid requestId)
         {
-            var satisfied = TransitionPreconditions.None;
-            var sourceChannel = request.GetAttributeValue<OptionSetValue>(RequestColumns.SourceChannel)?.Value;
+            var request = FindActive(sys, Tables.Request, RequestColumns.Id, requestId,
+                RequestColumns.RequestStatus, RequestColumns.RequestNumber, RequestColumns.Name, RequestColumns.RequestTypeId,
+                RequestColumns.ApplicantContactId, RequestColumns.Description, RequestColumns.Priority, RequestColumns.SourceChannel,
+                RequestColumns.SubmittedOn, RequestColumns.LastStatusChangedOn);
+            if (request == null) Fail("FUNCTIONAL", "Request not found or inactive.");
+            return request;
+        }
 
-            if (requestType != null)
+        private static bool TryReturnDuplicate(IOrganizationService sys, IPluginExecutionContext ctx, Command command)
+        {
+            // Across all requests, so that reuse of a key against another request is detected.
+            var recorded = sys.RetrieveMultiple(new QueryExpression(Tables.StatusHistory)
             {
-                var today = DateOnly.FromDateTime(utcNow);
-                var validFrom = requestType.GetAttributeValue<DateTime?>(RequestTypeColumns.ValidFrom);
-                var validTo = requestType.GetAttributeValue<DateTime?>(RequestTypeColumns.ValidTo);
-                var portalChannel = channel == ActorChannel.PowerPages || sourceChannel == (int)ActorChannel.PowerPages;
+                ColumnSet = new ColumnSet(StatusHistoryColumns.RequestId, StatusHistoryColumns.FromStatus,
+                    StatusHistoryColumns.ToStatus, StatusHistoryColumns.Action),
+                Criteria = { Conditions = { new ConditionExpression(StatusHistoryColumns.OperationKey, ConditionOperator.Equal, command.OperationKey) } },
+                TopCount = 1,
+            }).Entities.FirstOrDefault();
+            if (recorded == null) return false;
 
-                if ((requestType.GetAttributeValue<OptionSetValue>("statecode")?.Value ?? 0) == 0
-                    && requestType.GetAttributeValue<bool>(RequestTypeColumns.IsActive)
-                    && (validFrom == null || DateOnly.FromDateTime(validFrom.Value) <= today)
-                    && (validTo == null || DateOnly.FromDateTime(validTo.Value) >= today)
-                    && (!portalChannel || requestType.GetAttributeValue<bool>(RequestTypeColumns.PortalEnabled)))
+            if (recorded.GetAttributeValue<EntityReference>(StatusHistoryColumns.RequestId)?.Id != command.RequestId
+                || Choice<RequestStatus>(recorded, StatusHistoryColumns.ToStatus) != command.Target
+                || recorded.GetAttributeValue<string>(StatusHistoryColumns.Action) != command.Action)
+                Fail("CONFLICT", "OperationKey was already used for a different request, target status or action.");
+            SetOutputs(ctx, Choice<RequestStatus>(recorded, StatusHistoryColumns.FromStatus) ?? 0, command.Target, true, recorded.Id,
+                CurrentRowVersion(sys, command.RequestId));
+            return true;
+        }
+
+        private static string CurrentRowVersion(IOrganizationService sys, Guid requestId)
+            => FindActive(sys, Tables.Request, RequestColumns.Id, requestId, RequestColumns.Id)?.RowVersion;
+
+        private static void SetOutputs(IPluginExecutionContext ctx, RequestStatus previous, RequestStatus current, bool duplicate, Guid historyId, string rowVersion)
+        {
+            ctx.OutputParameters["Success"] = true;
+            ctx.OutputParameters["WasDuplicate"] = duplicate;
+            ctx.OutputParameters["PreviousStatus"] = (int)previous;
+            ctx.OutputParameters["CurrentStatus"] = (int)current;
+            ctx.OutputParameters["StatusHistoryId"] = historyId;
+            ctx.OutputParameters["CurrentRowVersion"] = rowVersion ?? string.Empty;
+        }
+
+        /// <summary>Validated input parameters. Identity never comes from here.</summary>
+        private sealed class Command
+        {
+            public Guid RequestId { get; private set; }
+            public RequestStatus Target { get; private set; }
+            public string Action { get; private set; }
+            public TransitionRule Rule { get; private set; }
+            public string Reason { get; private set; }
+            public ActorChannel Channel { get; private set; }
+            public string OperationKey { get; private set; }
+            public string CorrelationId { get; private set; }
+            public string ExpectedRowVersion { get; private set; }
+            public Guid? WorkItemId { get; private set; }
+
+            public static Command Read(IPluginExecutionContext ctx)
+            {
+                var p = ctx.InputParameters;
+                var requestId = GetGuid(p, "RequestId");
+                var target = GetInt(p, "TargetStatus");
+                var action = GetString(p, "Action");
+                var reason = GetString(p, "Reason");
+                var channel = GetInt(p, "ActorChannel");
+                var operationKey = GetString(p, "OperationKey");
+                var correlationId = GetString(p, "CorrelationId") ?? ctx.CorrelationId.ToString();
+                var workItemId = GetGuid(p, "WorkItemId");
+
+                if (requestId == null) Fail("CONTRACT", "RequestId is required.");
+                if (target == null || !Enum.IsDefined(typeof(RequestStatus), target.Value)) Fail("CONTRACT", "TargetStatus must be a value of al_requeststatus.");
+                if (action == null || action.Length > MaxLengths.Action) Fail("CONTRACT", "Action is required (max 100 characters).");
+                if (channel == null || !Enum.IsDefined(typeof(ActorChannel), channel.Value)) Fail("CONTRACT", "ActorChannel must be a value of al_channel.");
+                if (operationKey == null || operationKey.Length > MaxLengths.OperationKey) Fail("CONTRACT", "OperationKey is required (max 200 characters).");
+                if (correlationId.Length > MaxLengths.CorrelationId) Fail("CONTRACT", "CorrelationId cannot exceed 100 characters.");
+                if (reason != null && reason.Length > MaxLengths.Reason) Fail("CONTRACT", "Reason cannot exceed 4000 characters.");
+                WorkItemStartPolicy.RequireAllowed(action, workItemId);
+
+                var rule = RequestTransitionEngine.Rules.FirstOrDefault(r => r.Action == action);
+                if (rule == null) Fail("CONTRACT", "Unknown Action.");
+                if ((int)rule.TargetStatus != target) Fail("CONTRACT", $"Action '{action}' leads to status {(int)rule.TargetStatus}, not {target}.");
+                if (OwningApi.TryGetValue(action, out var owner)) Fail("CONTRACT", $"Action '{action}' must be executed through {owner}.");
+                if (channel == (int)ActorChannel.PowerPages)
+                    Fail("FUNCTIONAL", $"{action} from Power Pages is not enabled until the session-to-contact mechanism is agreed (KB-Q07).");
+
+                return new Command
                 {
-                    satisfied |= TransitionPreconditions.RequestTypeAvailable;
-                }
-
-                if (requestType.GetAttributeValue<bool>(RequestTypeColumns.AllowsAdditionalInfo))
-                {
-                    satisfied |= TransitionPreconditions.AdditionalInfoAllowed;
-                }
-
-                satisfied |= requestType.GetAttributeValue<bool>(RequestTypeColumns.RequiresTechnicalWork)
-                    ? TransitionPreconditions.TechnicalWorkRequired
-                    : TransitionPreconditions.NoPendingTechnicalWork;
-            }
-
-            if (!string.IsNullOrWhiteSpace(request.GetAttributeValue<string>(RequestColumns.Name))
-                && !string.IsNullOrWhiteSpace(request.GetAttributeValue<string>(RequestColumns.Description))
-                && request.GetAttributeValue<EntityReference>(RequestColumns.ApplicantContactId) != null
-                && request.GetAttributeValue<OptionSetValue>(RequestColumns.Priority) != null
-                && sourceChannel is int source && Enum.IsDefined(typeof(ActorChannel), source))
-            {
-                satisfied |= TransitionPreconditions.RequiredFieldsPresent;
-            }
-
-            if (assignments.Any(a => RoleOf(a) == AssignmentRole.Officer))
-            {
-                satisfied |= TransitionPreconditions.ActiveOfficerAssignment;
-            }
-
-            if (assignments.Any(a => RoleOf(a) == AssignmentRole.Technician && a.GetAttributeValue<EntityReference>(AssignmentColumns.WorkItemId) != null))
-            {
-                satisfied |= TransitionPreconditions.ActiveTechnicianAssignment;
-            }
-
-            return satisfied;
-        }
-
-        private static AssignmentRole RequiredAssignmentRole(TransitionRule rule)
-            => (rule.AllowedRoles & CaseFlowRole.Officer) != 0 ? AssignmentRole.Officer : AssignmentRole.Technician;
-
-        private static bool HoldsAssignment(IReadOnlyList<Entity> assignments, AssignmentRole role, Guid userId, HashSet<Guid> teams)
-        {
-            return assignments.Any(a => RoleOf(a) == role
-                && (a.GetAttributeValue<EntityReference>(AssignmentColumns.AssigneeUserId)?.Id == userId
-                    || (a.GetAttributeValue<EntityReference>(AssignmentColumns.AssigneeTeamId) is EntityReference team && teams.Contains(team.Id))));
-        }
-
-        private static AssignmentRole? RoleOf(Entity assignment)
-            => (AssignmentRole?)assignment.GetAttributeValue<OptionSetValue>(AssignmentColumns.AssignmentRole)?.Value;
-
-        private static string RowVersionOf(Entity entity)
-        {
-            if (!string.IsNullOrWhiteSpace(entity.RowVersion)) return entity.RowVersion;
-            return entity.GetAttributeValue<long?>(VersionNumber)?.ToString(CultureInfo.InvariantCulture);
-        }
-
-        // ---- Input parameters (values only; identity always comes from the execution context)
-
-        private static TransitionCommand ReadCommand(ParameterCollection p, Guid contextCorrelationId)
-        {
-            return new TransitionCommand
-            {
-                RequestId = GetGuid(p, "RequestId") ?? throw Invalid("RequestId is required."),
-                TargetStatus = (RequestStatus)(GetInt(p, "TargetStatus") ?? throw Invalid("TargetStatus is required.")),
-                Action = GetString(p, "Action") ?? throw Invalid("Action is required."),
-                Reason = GetString(p, "Reason"),
-                ActorChannel = (ActorChannel)(GetInt(p, "ActorChannel") ?? throw Invalid("ActorChannel is required.")),
-                OperationKey = GetString(p, "OperationKey") ?? throw Invalid("OperationKey is required."),
-                CorrelationId = GetString(p, "CorrelationId") ?? contextCorrelationId.ToString("D"),
-                ExpectedRowVersion = GetString(p, "ExpectedRowVersion"),
-            };
-        }
-
-        private static Guid? GetGuid(ParameterCollection p, string name)
-        {
-            if (!p.Contains(name) || p[name] == null) return null;
-            if (p[name] is Guid g) return g == Guid.Empty ? (Guid?)null : g;
-            if (p[name] is EntityReference r) return r.Id == Guid.Empty ? (Guid?)null : r.Id;
-            var s = p[name].ToString().Trim();
-            if (s.Length == 0) return null;
-            if (Guid.TryParse(s, out var parsed)) return parsed == Guid.Empty ? (Guid?)null : parsed;
-            throw Invalid($"{name} is not a valid GUID.");
-        }
-
-        private static int? GetInt(ParameterCollection p, string name)
-        {
-            if (!p.Contains(name) || p[name] == null) return null;
-            switch (p[name])
-            {
-                case int i: return i;
-                case OptionSetValue o: return o.Value;
-                default:
-                    var s = p[name].ToString().Trim();
-                    if (s.Length == 0) return null;
-                    if (int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)) return parsed;
-                    throw Invalid($"{name} is not a valid integer.");
+                    RequestId = requestId.Value,
+                    Target = rule.TargetStatus,
+                    Action = action,
+                    Rule = rule,
+                    Reason = reason,
+                    Channel = (ActorChannel)channel.Value,
+                    OperationKey = operationKey,
+                    CorrelationId = correlationId,
+                    ExpectedRowVersion = GetString(p, "ExpectedRowVersion"),
+                    WorkItemId = workItemId,
+                };
             }
         }
-
-        private static string GetString(ParameterCollection p, string name)
-        {
-            var s = p.Contains(name) ? (p[name] as string)?.Trim() : null;
-            return string.IsNullOrEmpty(s) ? null : s;
-        }
-
-        private static CaseFlowDomainException Invalid(string message) => new CaseFlowDomainException(ErrorCodes.InvalidInput, message);
     }
 }

@@ -20,7 +20,9 @@ public sealed record StatusHistoryEntry
     /// <summary>Verified external applicant (contact). Mutually exclusive with <see cref="ActorUserId"/>.</summary>
     public Guid? ActorContactId { get; init; }
     public Guid ActorId => ActorUserId ?? ActorContactId ?? Guid.Empty;
-    public required ActorChannel ActorChannel { get; init; }
+
+    /// <summary>Null when the caller did not report a channel (US-05.1 omits ActorChannel).</summary>
+    public required ActorChannel? ActorChannel { get; init; }
     public required DateTime ChangedOnUtc { get; init; }
     public required int Sequence { get; init; }
     public string? CorrelationId { get; init; }
@@ -38,7 +40,7 @@ public static class StatusHistoryFactory
         string? reason,
         Guid? actorUserId,
         Guid? actorContactId,
-        ActorChannel actorChannel,
+        ActorChannel? actorChannel,
         string operationKey,
         DateTime changedOnUtc,
         int sequence,
@@ -52,7 +54,7 @@ public static class StatusHistoryFactory
         Require(reason is null || reason.Length <= MaxLengths.Reason, "Reason is too long.");
         Require(correlationId is null || correlationId.Length <= MaxLengths.CorrelationId, "CorrelationId is too long.");
         Require(IsPresent(actorUserId) ^ IsPresent(actorContactId), "Exactly one actor (user or contact) is required.");
-        Require(Enum.IsDefined(actorChannel), "ActorChannel is not a valid al_channel value.");
+        Require(actorChannel is null || Enum.IsDefined(actorChannel.Value),"ActorChannel is not a valid al_channel value.");
         Require(changedOnUtc.Kind == DateTimeKind.Utc, "ChangedOnUtc must be a UTC timestamp.");
         Require(sequence >= 1, "Sequence must be positive.");
 

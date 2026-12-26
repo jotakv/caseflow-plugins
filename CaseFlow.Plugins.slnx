@@ -4,6 +4,7 @@
     <Project Path="src/CaseFlow.Plugins.Domain/CaseFlow.Plugins.Domain.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/CaseFlow.Plugins.AdapterTests/CaseFlow.Plugins.AdapterTests.csproj" />
     <Project Path="tests/CaseFlow.Plugins.Tests/CaseFlow.Plugins.Tests.csproj" />
   </Folder>
 </Solution>

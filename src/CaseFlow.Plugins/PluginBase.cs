@@ -1,3 +1,4 @@
+using CaseFlow.Plugins.Domain;
 using Microsoft.Xrm.Sdk;
 using Microsoft.Xrm.Sdk.Extensions;
 using Microsoft.Xrm.Sdk.PluginTelemetry;
@@ -14,6 +15,12 @@ namespace CaseFlow.Plugins
     /// </summary>
     public abstract class PluginBase : IPlugin
     {
+        /// <summary>OrganizationServiceFault.ErrorCode of a duplicate record.</summary>
+        private const int DuplicateRecord = unchecked((int)0x80040237);
+
+        /// <summary>OrganizationServiceFault.ErrorCode of a duplicate alternate key value.</summary>
+        private const int DuplicateAlternateKey = unchecked((int)0x80060892);
+
         protected string PluginClassName { get; }
 
         /// <summary>
@@ -54,17 +61,70 @@ namespace CaseFlow.Plugins
                 // Now exit - if the derived plugin has incorrectly registered overlapping event registrations, guard against multiple executions.
                 return;
             }
+            catch (CaseFlowDomainException refusal)
+            {
+                localPluginContext.Trace($"Refused: {refusal.Code}");
+
+                throw new InvalidPluginExecutionException(OperationStatus.Failed, ErrorCategoryMapper.ToDataverseMessage(refusal));
+            }
+            catch (InvalidPluginExecutionException business) when (IsBusinessError(business))
+            {
+                throw;
+            }
             catch (FaultException<OrganizationServiceFault> orgServiceFault)
             {
-                localPluginContext.Trace($"Exception: {orgServiceFault.ToString()}");
+                localPluginContext.Trace($"OrganizationServiceFault 0x{orgServiceFault.Detail?.ErrorCode ?? 0:X8} {orgServiceFault.Detail?.Message}: {orgServiceFault}");
 
-                throw new InvalidPluginExecutionException($"OrganizationServiceFault: {orgServiceFault.Message}", orgServiceFault);
+                throw Sanitized(localPluginContext);
+            }
+            catch (Exception unexpected)
+            {
+                localPluginContext.Trace($"Unexpected exception: {unexpected}");
+
+                throw Sanitized(localPluginContext);
             }
             finally
             {
                 localPluginContext.Trace($"Exiting {PluginClassName}.Execute()");
             }
         }
+
+        /// <summary>
+        /// Runs a write and turns a duplicate alternate key into CASEFLOW_CONFLICT (F-11). The failed write dooms the
+        /// transaction, so the winning row cannot be read here: a retry finds it through the idempotency lookup.
+        /// </summary>
+        internal static void MapDuplicateKeyFault(Action write, string conflictMessage)
+        {
+            try
+            {
+                write();
+            }
+            catch (FaultException<OrganizationServiceFault> fault) when (IsDuplicateKeyFault(fault.Detail))
+            {
+                throw new InvalidPluginExecutionException(OperationStatus.Failed, $"{ErrorCategoryMapper.Conflict}: {conflictMessage}");
+            }
+        }
+
+        private static bool IsDuplicateKeyFault(OrganizationServiceFault fault)
+        {
+            for (; fault != null; fault = fault.InnerFault)
+            {
+                if (fault.ErrorCode == DuplicateRecord || fault.ErrorCode == DuplicateAlternateKey) return true;
+            }
+
+            return false;
+        }
+
+        private static bool IsBusinessError(InvalidPluginExecutionException exception)
+            => exception.Message != null && exception.Message.StartsWith("CASEFLOW_", StringComparison.Ordinal);
+
+        /// <summary>
+        /// Generic error for the caller (F-12, LAW-05). No inner exception: it would carry the platform message,
+        /// privilege names and principal ids that were just written to the trace.
+        /// </summary>
+        private static InvalidPluginExecutionException Sanitized(ILocalPluginContext context)
+            => new InvalidPluginExecutionException(OperationStatus.Failed,
+                $"CASEFLOW_INFRASTRUCTURE: Operation failed (correlation={context.PluginExecutionContext.CorrelationId}).");
 
         /// <summary>
         /// Placeholder for a custom plug-in implementation.
@@ -258,11 +318,9 @@ namespace CaseFlow.Plugins
 
             try
             {
-
-                if (args == null || args.Length == 0)
-                    _tracingService.Trace($"[+{deltaMilliseconds:N0}ms] - {message}");
-                else
-                    _tracingService.Trace($"[+{deltaMilliseconds:N0}ms] - {string.Format(message, args)}");
+                // Passed as an argument: braces in a platform message must not be read as a format string.
+                var text = args == null || args.Length == 0 ? message : string.Format(message, args);
+                _tracingService.Trace("{0}", $"[+{deltaMilliseconds:N0}ms] - {text}");
             }
             catch (FormatException ex)
             {

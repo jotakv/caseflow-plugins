@@ -59,11 +59,27 @@ public class ContractTests
     }
 
     [Fact]
+    public void Actor_channel_is_optional_and_zero_means_absent()
+    {
+        Assert.Null((Officer with { ActorChannel = (ActorChannel)0 }).ActorChannel);
+        Assert.True((Officer with { ActorChannel = (ActorChannel)0 }).Validate().IsValid);
+        Assert.True((Officer with { ActorChannel = ActorChannel.PowerAutomate }).Validate().IsValid);
+        AssertSingleError(Officer with { ActorChannel = (ActorChannel)1 }, "ActorChannel");
+    }
+
+    [Theory]
+    [InlineData("al_AssignCaseWork")]
+    [InlineData("al_TransitionRequestStatus")]
+    [InlineData("al_SubmitWorkReport")]
+    public void Operations_that_write_the_request_are_trusted(string name) =>
+        Assert.Contains(name, CustomApiNames.TrustedForRequestWrites);
+
+    [Fact]
     public void Dto_shapes_match_the_DEV_schema()
     {
         Assert.Equal(
             [
-                ("AssigneeTeamId", typeof(Guid?)), ("AssigneeUserId", typeof(Guid?)), ("AssignmentKey", typeof(string)),
+                ("ActorChannel", typeof(ActorChannel?)), ("AssigneeTeamId", typeof(Guid?)), ("AssigneeUserId", typeof(Guid?)), ("AssignmentKey", typeof(string)),
                 ("AssignmentRole", typeof(AssignmentRole)), ("CorrelationId", typeof(string)), ("Reason", typeof(string)),
                 ("RequestId", typeof(Guid)), ("WorkItemId", typeof(Guid?)),
             ],
@@ -94,6 +110,9 @@ public class ContractTests
         AssertChoices<ActorChannel>("PowerPages", "ModelDrivenApp", "CanvasApp", "PowerAutomate", "Integration", "Administration");
         AssertChoices<AssignmentRole>("Officer", "Technician", "Approver", "Reviewer");
         AssertChoices<AssignmentStatus>("Active", "Completed", "Superseded", "Cancelled");
+        AssertChoices<WorkItemStatus>("Pending", "Assigned", "InProgress", "Submitted", "Returned", "Accepted", "Cancelled");
+        AssertChoices<WorkReportStatus>("Draft", "Submitted", "Accepted", "Superseded");
+        AssertChoices<WorkReportResult>("Compliant", "NonCompliant", "WithObservations", "Inconclusive");
 
         static void AssertChoices<T>(params string[] names) where T : struct, Enum => Assert.Equal(
             names.Select((name, index) => (name, 120910000 + index)),

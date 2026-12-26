@@ -31,6 +31,15 @@ public static class RequestValidationRules
         RequestColumns.LastStatusChangedOn,
     ]);
 
+    /// <summary>
+    /// al_sourcechannel to persist on Create (US-04.2, LAW-04). For the portal identity the server decides and the
+    /// supplied value is ignored; other callers keep theirs.
+    /// </summary>
+    /// <param name="isPortalCaller">Must come from the caller's security roles, never from the payload.</param>
+    /// <param name="suppliedChannel">al_sourcechannel in the Create target, if any.</param>
+    public static ActorChannel? ResolveCreateSourceChannel(bool isPortalCaller, ActorChannel? suppliedChannel) =>
+        isPortalCaller ? ActorChannel.PowerPages : suppliedChannel;
+
     public static ValidationResult ValidateCreate(RequestCreateInput input, DateTime utcNow)
     {
         ArgumentNullException.ThrowIfNull(input);
@@ -96,7 +105,7 @@ public static class RequestValidationRules
     /// clears the column.
     /// </param>
     /// <param name="isTrustedCustomApiContext">
-    /// Must come from the server-side SharedVariables marker, never from caller input or Depth.
+    /// Must come from the server-side ParentContext chain, never from caller input or Depth.
     /// </param>
     public static ValidationResult ValidateUpdate(IEnumerable<string> targetColumns, bool isTrustedCustomApiContext)
     {

@@ -9,8 +9,9 @@ namespace CaseFlow.Plugins
     ///
     /// The rules live in <see cref="RequestValidationRules"/>. A write is trusted only when the server-side
     /// ParentContext chain contains one of <see cref="CustomApiNames.TrustedForRequestWrites"/>; Depth and caller
-    /// input are never used. This keeps al_AssignCaseWork (US-04.3, which writes al_requeststatus) and
-    /// al_TransitionRequestStatus working while direct Updates of server-owned columns are refused.
+    /// input are never used. The chain does not depend on the identity of the write, so the elevated writes of
+    /// al_AssignCaseWork, al_TransitionRequestStatus and al_SubmitWorkReport pass while direct Updates of
+    /// server-owned columns are refused. On Create by the portal identity it also stamps al_sourcechannel.
     /// Register Update with a pre-image named "PreImage".
     /// </summary>
     public class ValidateRequest : PluginBase
@@ -37,23 +38,29 @@ namespace CaseFlow.Plugins
                 return;
             }
 
-            try
+            switch (ctx.MessageName)
             {
-                switch (ctx.MessageName)
-                {
-                    case "Create":
-                        ValidateCreate(local.PluginUserService, target);
-                        break;
-                    case "Update":
-                        ValidateUpdate(local, ctx, target);
-                        break;
-                }
+                case "Create":
+                    StampSourceChannel(local, ctx, target);
+                    ValidateCreate(local.PluginUserService, target);
+                    break;
+                case "Update":
+                    ValidateUpdate(local, ctx, target);
+                    break;
             }
-            catch (CaseFlowDomainException ex)
-            {
-                local.Trace($"al_request {ctx.MessageName} refused: {ex.Code}");
-                throw new InvalidPluginExecutionException(OperationStatus.Failed, ErrorCategoryMapper.ToDataverseMessage(ex));
-            }
+        }
+
+        /// <summary>The server, not the payload, decides al_sourcechannel for the portal identity (US-04.2, LAW-04).</summary>
+        private static void StampSourceChannel(ILocalPluginContext local, IPluginExecutionContext ctx, Entity target)
+        {
+            var sys = local.OrgSvcFactory.CreateOrganizationService(null); // the caller may not be able to read roles
+            var isPortalCaller = Common.HasAnyRole(sys, ctx.InitiatingUserId, SecurityRoles.PortalIntegration);
+            var supplied = Common.Choice<ActorChannel>(target, RequestColumns.SourceChannel);
+            var channel = RequestValidationRules.ResolveCreateSourceChannel(isPortalCaller, supplied);
+            if (channel == supplied) return;
+
+            target[RequestColumns.SourceChannel] = new OptionSetValue((int)channel.Value);
+            local.Trace($"al_sourcechannel set by the server to {(int)channel.Value}.");
         }
 
         /// <summary>True when an approved CaseFlow Custom API is an ancestor of this pipeline execution.</summary>

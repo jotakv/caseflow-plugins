@@ -1,7 +1,7 @@
 namespace CaseFlow.Plugins.Domain;
 
 /// <summary>
-/// Request of al_AssignCaseWork exactly as deployed in DEV (CaseFlow 1.0.0.12): 8 parameters, of which
+/// Request of al_AssignCaseWork exactly as deployed in DEV (CaseFlow 1.0.0.18): 9 parameters, of which
 /// only RequestId and AssignmentRole are required.
 /// </summary>
 public sealed record AssignCaseWorkRequest
@@ -14,6 +14,15 @@ public sealed record AssignCaseWorkRequest
     public string? AssignmentKey { get; init; }
     public string? Reason { get; init; }
     public string? CorrelationId { get; init; }
+
+    /// <summary>
+    /// Channel recorded in al_statushistory. Dataverse delivers an omitted optional Integer as 0, so 0 means absent.
+    /// </summary>
+    public ActorChannel? ActorChannel
+    {
+        get;
+        init => field = value == default(ActorChannel) ? null : value;
+    }
 
     /// <summary>
     /// Checks everything decidable from the payload. Guid.Empty counts as "not supplied". Rules that need
@@ -36,6 +45,7 @@ public sealed record AssignCaseWorkRequest
             nameof(AssignmentKey), "AssignmentKey is blank or too long.");
         Check(Reason is null || Reason.Length <= MaxLengths.Reason, nameof(Reason), "Reason is too long.");
         Check(CorrelationId is null || CorrelationId.Length <= MaxLengths.CorrelationId, nameof(CorrelationId), "CorrelationId is too long.");
+        Check(ActorChannel is null || Enum.IsDefined(ActorChannel.Value), nameof(ActorChannel), "ActorChannel is not a valid al_channel value.");
 
         return new ValidationResult(errors);
 
@@ -49,6 +59,90 @@ public sealed record AssignCaseWorkRequest
     }
 
     private static bool IsPresent(Guid? id) => id is { } value && value != Guid.Empty;
+}
+
+/// <summary>Facts about the assignment scope, read by the adapter after locking the request row.</summary>
+public sealed record AssignmentState
+{
+    public required AssignmentRole Role { get; init; }
+    public required RequestStatus RequestStatus { get; init; }
+    public bool HasWorkItem { get; init; }
+
+    /// <summary>al_workitemstatus of the target work item; null without a work item or when the column is empty.</summary>
+    public WorkItemStatus? WorkItemStatus { get; init; }
+
+    /// <summary>al_requirestechnicalwork of the request type; null when it is unknown.</summary>
+    public bool? RequiresTechnicalWork { get; init; }
+
+    /// <summary>An Active assignment already exists in the scope, so this one is a reassignment.</summary>
+    public bool SupersedesActiveAssignment { get; init; }
+    public string? Reason { get; init; }
+}
+
+/// <summary>Authorization and state guards of al_AssignCaseWork (F-05 / CF-001052 and F-07).</summary>
+public static class AssignmentPolicy
+{
+    private static readonly RequestStatus[] Terminal = [RequestStatus.Approved, RequestStatus.Rejected, RequestStatus.Closed];
+
+    private static readonly RequestStatus[] TechnicianAssignable =
+    [
+        RequestStatus.InReview,
+        RequestStatus.AssignedToTechnician,
+        RequestStatus.InProgress,
+        RequestStatus.ReturnedToTechnician,
+    ];
+
+    /// <summary>
+    /// Security roles that may call the operation. They mirror who could complete it in DEV with their own
+    /// privileges: the integration role cannot write al_workitem, so it cannot assign technicians.
+    /// </summary>
+    public static string[] AuthorizedCallerRoles(AssignmentRole role) => role == AssignmentRole.Technician
+        ? [SecurityRoles.SystemAdministrator, CaseFlowRoleNames.Officer, CaseFlowRoleNames.Administrator]
+        : [SecurityRoles.SystemAdministrator, CaseFlowRoleNames.Officer, CaseFlowRoleNames.Administrator, SecurityRoles.PortalIntegration];
+
+    /// <summary>Stops at the first violation, so a refusal always has a single category.</summary>
+    public static ValidationResult Validate(AssignmentState state)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        var isTechnician = state.Role == AssignmentRole.Technician;
+
+        if (state.Role == AssignmentRole.Officer && state.HasWorkItem)
+        {
+            return Refuse(ErrorCodes.InvalidInput, AssignmentColumns.WorkItemId, "WorkItemId must be empty for the Officer role.");
+        }
+
+        if (Terminal.Contains(state.RequestStatus))
+        {
+            return Refuse(ErrorCodes.PreconditionFailed, RequestColumns.RequestStatus, "The request is already decided or closed.");
+        }
+
+        if (isTechnician && !TechnicianAssignable.Contains(state.RequestStatus))
+        {
+            return Refuse(ErrorCodes.PreconditionFailed, RequestColumns.RequestStatus,
+                "A technician can only be assigned while the request is In Review or in technical work.");
+        }
+
+        if (isTechnician && state.RequiresTechnicalWork == false)
+        {
+            return Refuse(ErrorCodes.PreconditionFailed, RequestTypeColumns.RequiresTechnicalWork,
+                "The request type does not require technical work.");
+        }
+
+        if (state.HasWorkItem && state.WorkItemStatus is WorkItemStatus.Accepted or WorkItemStatus.Cancelled)
+        {
+            return Refuse(ErrorCodes.PreconditionFailed, WorkItemColumns.WorkItemStatus, "The work item is already Accepted or Cancelled.");
+        }
+
+        if (state.SupersedesActiveAssignment && string.IsNullOrWhiteSpace(state.Reason))
+        {
+            return Refuse(ErrorCodes.InvalidInput, AssignmentColumns.Reason, "Reason is required to replace an active assignment.");
+        }
+
+        return new ValidationResult([]);
+    }
+
+    private static ValidationResult Refuse(string code, string field, string message) =>
+        new([new ValidationError(code, field, message)]);
 }
 
 public static class AssignCaseWorkOutcomes

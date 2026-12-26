@@ -79,6 +79,27 @@ public class RequestValidationRulesTests
     }
 
     [Theory]
+    [InlineData(null)]
+    [InlineData(ActorChannel.PowerPages)]
+    [InlineData(ActorChannel.ModelDrivenApp)]
+    [InlineData(ActorChannel.Administration)]
+    public void Portal_source_channel_is_decided_by_the_server(ActorChannel? supplied)
+    {
+        Assert.Equal(ActorChannel.PowerPages, RequestValidationRules.ResolveCreateSourceChannel(isPortalCaller: true, supplied));
+        Assert.Equal(supplied, RequestValidationRules.ResolveCreateSourceChannel(isPortalCaller: false, supplied));
+    }
+
+    [Fact]
+    public void Spoofed_portal_channel_cannot_reach_a_portal_disabled_type()
+    {
+        var spoofed = Valid with { RequestType = ActiveType with { PortalEnabled = false }, SourceChannel = ActorChannel.ModelDrivenApp };
+        var stamped = spoofed with { SourceChannel = RequestValidationRules.ResolveCreateSourceChannel(true, spoofed.SourceChannel) };
+
+        AssertSingleError(stamped, ErrorCodes.PreconditionFailed, "al_requesttypeid");
+        Assert.True(RequestValidationRules.ValidateCreate(stamped with { RequestType = ActiveType }, Now).IsValid);
+    }
+
+    [Theory]
     [InlineData("al_requeststatus")]
     [InlineData("al_submittedon")]
     [InlineData("al_resolvedon")]

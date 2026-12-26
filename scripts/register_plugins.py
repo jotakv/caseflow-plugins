@@ -7,21 +7,35 @@ Python 3.10+, standard library only.
                      PE/ECMA-335 reader) and exit 1 unless the assembly is strong-name signed with
                      PublicKeyToken=7721c60528b681d1, the key the assembly was registered with in DEV.
   --dry-run          Print the idempotent registration plan. Reads nothing remote, changes nothing.
-  --apply            Phase B. Refused unless CASEFLOW_DATAVERSE_URL is set, --confirm-env DEV is given
-                     and the DLL passes --check-token. Even then this version only reports the plan:
-                     the Dataverse writes are not implemented yet, so it never mutates an environment.
+  --apply            Phase B, DEV only. Applies the plan and can be run again: creates what is missing,
+                     updates the assembly in place and reports other differences without changing them.
+                     Before the first write it requires all of these:
+                       - the DLL passes --check-token
+                       - --confirm-env DEV
+                       - CASEFLOW_DATAVERSE_URL, the https URL of the DEV environment
+                       - an Azure CLI session (az login) that can get a token for that URL
+                       - CASEFLOW_DEV_ORGANIZATION_ID equal to the OrganizationId that answers, and that
+                         organization has the friendly name DEV
 
-Exit codes: 0 success, 1 check failed, 2 usage error or refused.
+Exit codes: 0 success, 1 check failed, apply failed or differences left, 2 usage error or refused.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
+import re
+import shutil
 import struct
+import subprocess
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
 from pathlib import Path
 
 EXPECTED_TOKEN = "7721c60528b681d1"
@@ -264,29 +278,68 @@ def check_token(dll: Path) -> tuple[bool, str]:
 
 
 # ---------------------------------------------------------------------------------------------------
-# Registration plan. Dataverse type codes: customapi request/response parameter Type
+# Registration spec, shared by --dry-run and --apply. customapi request/response parameter Type codes:
 # 0 Boolean, 7 Integer, 10 String, 12 Guid. Step stage 20 = PreOperation, mode 0 = synchronous.
 
-TRANSITION_REQUEST_PARAMETERS = [
-    ("RequestId", "Guid", 12, False),
-    ("TargetStatus", "Integer", 7, False),
-    ("Action", "String", 10, False),
-    ("Reason", "String", 10, True),
-    ("ActorChannel", "Integer", 7, False),
-    ("OperationKey", "String", 10, False),
-    ("CorrelationId", "String", 10, True),
-    ("ExpectedRowVersion", "String", 10, True),  # additive, pending approval (US-04.1 KB-US-04.1-R01)
+TYPE_NAMES = {0: "Boolean", 7: "Integer", 10: "String", 12: "Guid"}
+
+# request: (uniquename, type, isoptional); response: (uniquename, type).
+CUSTOM_APIS = [
+    {
+        "uniquename": "al_AssignCaseWork",
+        "plugintype": "CaseFlow.Plugins.AssignCaseWork",
+        "displayname": "AL Assign Case Work",
+        "description": "Creates an assignment with consistent history and ownership (US-04.3). Idempotent by AssignmentKey.",
+        "request": [
+            ("RequestId", 12, False),
+            ("AssignmentRole", 7, False),
+            ("AssigneeUserId", 12, True),
+            ("AssigneeTeamId", 12, True),
+            ("WorkItemId", 12, True),
+            ("Reason", 10, True),
+            ("AssignmentKey", 10, True),
+            ("CorrelationId", 10, True),
+            ("ActorChannel", 7, True),
+        ],
+        "response": [("AssignmentId", 12), ("Outcome", 10), ("Sequence", 7), ("SupersededCount", 7)],
+    },
+    {
+        "uniquename": "al_TransitionRequestStatus",
+        "plugintype": "CaseFlow.Plugins.TransitionRequestStatus",
+        "displayname": "AL Transition Request Status",
+        "description": "Controlled al_request transition with status history (US-04.1). Idempotent by OperationKey.",
+        "request": [
+            ("RequestId", 12, False),
+            ("TargetStatus", 7, False),
+            ("Action", 10, False),
+            ("Reason", 10, True),
+            ("ActorChannel", 7, False),
+            ("OperationKey", 10, False),
+            ("CorrelationId", 10, True),
+            ("ExpectedRowVersion", 10, True),
+            ("WorkItemId", 12, True),
+        ],
+        "response": [
+            ("Success", 0),
+            ("PreviousStatus", 7),
+            ("CurrentStatus", 7),
+            ("WasDuplicate", 0),
+            ("StatusHistoryId", 12),
+            ("CurrentRowVersion", 10),
+        ],
+    },
+    {
+        "uniquename": "al_SubmitWorkReport",
+        "plugintype": "CaseFlow.Plugins.SubmitWorkReport",
+        "displayname": "AL Submit Work Report",
+        "description": "Submits a draft work report with versioning (US-04.4). Idempotent by ClientOperationId.",
+        "request": [("WorkReportId", 12, False), ("ClientOperationId", 10, True), ("CorrelationId", 10, True)],
+        "response": [("Success", 0), ("WorkReportId", 12), ("VersionNumber", 7), ("WasDuplicate", 0)],
+    },
 ]
 
-TRANSITION_RESPONSE_PROPERTIES = [
-    ("Success", "Boolean", 0),
-    ("RequestId", "Guid", 12),  # additive
-    ("PreviousStatus", "Integer", 7),
-    ("CurrentStatus", "Integer", 7),
-    ("WasDuplicate", "Boolean", 0),
-    ("StatusHistoryId", "Guid", 12),
-    ("CurrentRowVersion", "String", 10),  # additive, pending approval
-]
+VALIDATE_REQUEST = "CaseFlow.Plugins.ValidateRequest"
+REQUEST_TABLE = "al_request"
 
 SERVER_OWNED_REQUEST_COLUMNS = [
     "al_requeststatus", "al_submittedon", "al_resolvedon", "al_closedon", "al_laststatuschangedon",
@@ -298,68 +351,359 @@ PRE_IMAGE_COLUMNS = [
 ]
 
 
+STEPS = [
+    {"message": "Create", "filteringattributes": None, "preimage": None},
+    {"message": "Update", "filteringattributes": ",".join(SERVER_OWNED_REQUEST_COLUMNS),
+     "preimage": {"entityalias": "PreImage", "attributes": ",".join(PRE_IMAGE_COLUMNS)}},
+]
+
+
+def _type_label(code: int) -> str:
+    return f"{TYPE_NAMES[code]} ({code})"
+
+
 def build_plan(execute_privilege_name: str | None) -> list[dict]:
-    plan = [
-        {
-            "action": "update pluginassembly content",
-            "match": {"name": ASSEMBLY_NAME, "publickeytoken": EXPECTED_TOKEN, "solution": SOLUTION},
-            "rule": "update in place only; never create a second assembly or delete plugin types",
-        },
-        {
-            "action": "keep plugintype",
-            "match": {"typename": "CaseFlow.Plugins.AssignCaseWork"},
-            "rule": "preserve the existing PluginTypeId bound to customapi al_AssignCaseWork (US-04.3)",
-        },
-        {
-            "action": "set customapi executeprivilegename" if execute_privilege_name else "skip customapi executeprivilegename",
-            "match": {"uniquename": "al_AssignCaseWork"},
-            "value": execute_privilege_name or "UNDECIDED: pass --execute-privilege-name (G-15)",
-        },
-        {
-            "action": "create plugintype if missing",
-            "match": {"typename": "CaseFlow.Plugins.TransitionRequestStatus"},
-        },
-        {
-            "action": "create customapi if missing",
-            "match": {"uniquename": "al_TransitionRequestStatus"},
+    plan = [{
+        "action": "update pluginassembly content",
+        "match": {"name": ASSEMBLY_NAME, "publickeytoken": EXPECTED_TOKEN, "solution": SOLUTION},
+        "rule": "update in place only; never create a second assembly or delete plugin types",
+    }]
+    for api in CUSTOM_APIS:
+        plan.append({"action": "create plugintype if missing", "match": {"typename": api["plugintype"]}})
+        plan.append({
+            "action": "create customapi if missing, and each missing parameter",
+            "match": {"uniquename": api["uniquename"]},
             "values": {
                 "bindingtype": "Global (0)",
                 "isfunction": False,
                 "isprivate": False,
-                "allowedcustomprocessingsteptype": "None (0), pending the US-04.1 extensibility decision",
-                "plugintypeid": "CaseFlow.Plugins.TransitionRequestStatus",
+                "allowedcustomprocessingsteptype": "None (0)",
+                "plugintypeid": api["plugintype"],
                 "solution": SOLUTION,
             },
             "requestparameters": [
-                {"uniquename": n, "type": f"{t} ({c})", "isoptional": o} for n, t, c, o in TRANSITION_REQUEST_PARAMETERS
+                {"uniquename": n, "type": _type_label(t), "isoptional": o} for n, t, o in api["request"]
             ],
-            "responseproperties": [
-                {"uniquename": n, "type": f"{t} ({c})"} for n, t, c in TRANSITION_RESPONSE_PROPERTIES
-            ],
-        },
-        {
-            "action": "create plugintype if missing",
-            "match": {"typename": "CaseFlow.Plugins.ValidateRequest"},
-        },
-        {
+            "responseproperties": [{"uniquename": n, "type": _type_label(t)} for n, t in api["response"]],
+        })
+    plan.append({
+        "action": "set customapi executeprivilegename" if execute_privilege_name else "skip customapi executeprivilegename",
+        "match": {"uniquename": "al_AssignCaseWork"},
+        "value": execute_privilege_name or "UNDECIDED: pass --execute-privilege-name (G-15)",
+    })
+    # Last: once these steps exist, only the Custom APIs above can write the server-owned columns.
+    plan.append({"action": "create plugintype if missing", "match": {"typename": VALIDATE_REQUEST}})
+    for step in STEPS:
+        values = {"stage": "PreOperation (20)", "mode": "Synchronous (0)", "rank": 1, "solution": SOLUTION}
+        if step["filteringattributes"]:
+            values["filteringattributes"] = step["filteringattributes"]
+        if step["preimage"]:
+            values["preimage"] = step["preimage"]
+        plan.append({
             "action": "create sdkmessageprocessingstep if missing",
-            "match": {"plugintype": "CaseFlow.Plugins.ValidateRequest", "message": "Create", "entity": "al_request"},
-            "values": {"stage": "PreOperation (20)", "mode": "Synchronous (0)", "rank": 1, "solution": SOLUTION},
-        },
-        {
-            "action": "create sdkmessageprocessingstep if missing",
-            "match": {"plugintype": "CaseFlow.Plugins.ValidateRequest", "message": "Update", "entity": "al_request"},
-            "values": {
-                "stage": "PreOperation (20)",
-                "mode": "Synchronous (0)",
-                "rank": 1,
-                "filteringattributes": ",".join(SERVER_OWNED_REQUEST_COLUMNS),
-                "preimage": {"entityalias": "PreImage", "attributes": ",".join(PRE_IMAGE_COLUMNS)},
-                "solution": SOLUTION,
-            },
-        },
-    ]
+            "match": {"plugintype": VALIDATE_REQUEST, "message": step["message"], "entity": REQUEST_TABLE},
+            "values": values,
+        })
     return plan
+
+
+# ---------------------------------------------------------------------------------------------------
+# --apply (DEV only)
+
+URL_VARIABLE = "CASEFLOW_DATAVERSE_URL"
+ORGANIZATION_VARIABLE = "CASEFLOW_DEV_ORGANIZATION_ID"
+DEV_FRIENDLY_NAME = "DEV"
+
+# Only Dataverse hosts: the access token is sent to this address.
+DATAVERSE_URL = re.compile(r"https://[a-z0-9-]+\.crm[0-9]*\.dynamics\.com", re.IGNORECASE)
+
+
+class Refused(Exception):
+    """A gate was not satisfied. Nothing was changed."""
+
+
+class ApplyError(Exception):
+    """Dataverse rejected a call, or its state is not what the plan expects."""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect would forward the access token to another address."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+class Dataverse:
+    """Minimal Web API client. Writes go into the CaseFlow solution."""
+
+    def __init__(self, url: str, token: str):
+        self._api = f"{url}/api/data/v9.2/"
+        self._token = token
+        self._opener = urllib.request.build_opener(_NoRedirect)
+
+    def rows(self, table: str, select: str, condition: str) -> list[dict]:
+        query = urllib.parse.quote(f"$select={select}&$filter={condition}", safe="=&$,()'")
+        return self._call("GET", f"{table}?{query}")["value"]
+
+    def get(self, path: str) -> dict:
+        return self._call("GET", urllib.parse.quote(path, safe="=@()'?/."))
+
+    def create(self, table: str, id_column: str, body: dict) -> str:
+        return self._call("POST", table, body)[id_column]
+
+    def update(self, table: str, row_id: str, body: dict) -> None:
+        # If-Match: * makes it an update only; without it a PATCH may create the row.
+        self._call("PATCH", f"{table}({row_id})", body, {"If-Match": "*"})
+
+    def _call(self, method: str, path: str, body: dict | None = None, extra: dict | None = None) -> dict:
+        headers = {
+            "Authorization": f"Bearer {self._token}",
+            "Accept": "application/json",
+            "OData-Version": "4.0",
+            "OData-MaxVersion": "4.0",
+        }
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            headers["MSCRM.SolutionUniqueName"] = SOLUTION
+        if method == "POST":
+            headers["Prefer"] = "return=representation"
+        headers.update(extra or {})
+        data = None if body is None else json.dumps(body).encode()
+        request = urllib.request.Request(self._api + path, data=data, method=method, headers=headers)
+        target = path.split("?")[0].split("(")[0]
+        try:
+            with self._opener.open(request, timeout=300) as response:
+                raw = response.read()
+        except urllib.error.HTTPError as error:
+            detail = error.read().decode("utf-8", "replace")[:600]
+            raise ApplyError(f"{method} {target} -> HTTP {error.code}: {detail}") from error
+        except OSError as error:
+            raise ApplyError(f"{method} {target} -> {error}. If this was a write, its outcome is unknown.") from error
+        return json.loads(raw) if raw else {}
+
+
+def _target_from_environment() -> tuple[str, uuid.UUID]:
+    url = os.environ.get(URL_VARIABLE, "").strip().rstrip("/")
+    if not DATAVERSE_URL.fullmatch(url):
+        raise Refused(f"set {URL_VARIABLE} to the https URL of the DEV Dataverse environment.")
+    try:
+        organization = uuid.UUID(os.environ.get(ORGANIZATION_VARIABLE, "").strip())
+    except ValueError:
+        raise Refused(f"set {ORGANIZATION_VARIABLE} to the OrganizationId of DEV ('pac org who').") from None
+    return url, organization
+
+
+def _azure_token(url: str) -> str:
+    az = shutil.which("az")  # az.cmd on Windows, which subprocess does not find by itself
+    if az is None:
+        raise Refused("Azure CLI (az) not found.")
+    result = subprocess.run(
+        [az, "account", "get-access-token", "--resource", url, "--query", "accessToken", "-o", "tsv"],
+        capture_output=True, text=True, check=False)
+    token = result.stdout.strip()
+    if result.returncode != 0 or not token:
+        raise Refused("no Azure CLI token for the environment. Run 'az login' first.")
+    return token
+
+
+def _require_dev(dataverse: Dataverse, organization: uuid.UUID) -> None:
+    """The organization that answers must be DEV, whatever the URL says."""
+    try:
+        detail = dataverse.get(
+            "RetrieveCurrentOrganization(AccessType=@p)?@p=Microsoft.Dynamics.CRM.EndpointAccessType'Default'")["Detail"]
+        actual, name = uuid.UUID(detail["OrganizationId"]), detail["FriendlyName"]
+    except (ApplyError, KeyError, TypeError, ValueError) as error:
+        raise Refused(f"the organization could not be verified ({error}).") from error
+    if actual != organization:
+        raise Refused(f"the connected OrganizationId does not match {ORGANIZATION_VARIABLE}.")
+    if name != DEV_FRIENDLY_NAME:
+        raise Refused(f"the connected organization is not named {DEV_FRIENDLY_NAME}.")
+
+
+def _single(rows: list[dict], what: str) -> dict | None:
+    if len(rows) > 1:
+        raise ApplyError(f"{what}: {len(rows)} rows found, expected one. Resolve the duplicate by hand.")
+    return rows[0] if rows else None
+
+
+def _required(rows: list[dict], what: str) -> dict:
+    row = _single(rows, what)
+    if row is None:
+        raise ApplyError(f"{what}: not found.")
+    return row
+
+
+class Registration:
+    """Applies the plan. Creates what is missing; existing rows that differ are reported as drift, not changed."""
+
+    def __init__(self, dataverse: Dataverse):
+        self._dv = dataverse
+        self.drift: list[str] = []
+
+    def run(self, dll: Path, execute_privilege_name: str | None) -> None:
+        assembly_id = self._update_assembly(dll)
+        for api in CUSTOM_APIS:
+            self._ensure_api(api, self._ensure_type(assembly_id, api["plugintype"]))
+        if execute_privilege_name:
+            self._set_execute_privilege("al_AssignCaseWork", execute_privilege_name)
+        if self.drift:
+            # The steps close every other route to the server-owned columns, so the APIs must be right first.
+            print("SKIPPED  ValidateRequest steps, until the differences are resolved")
+            return
+        type_id = self._ensure_type(assembly_id, VALIDATE_REQUEST)
+        for step in STEPS:
+            self._ensure_step(type_id, step)
+
+    def _update_assembly(self, dll: Path) -> str:
+        row = _required(self._dv.rows("pluginassemblies", "pluginassemblyid,publickeytoken", f"name eq '{ASSEMBLY_NAME}'"),
+                        f"pluginassembly {ASSEMBLY_NAME}")
+        if (row.get("publickeytoken") or "").lower() != EXPECTED_TOKEN:
+            raise ApplyError("the registered assembly has another PublicKeyToken.")
+        content = base64.b64encode(dll.read_bytes()).decode("ascii")
+        self._dv.update("pluginassemblies", row["pluginassemblyid"], {"content": content})
+        print(f"updated  pluginassembly {ASSEMBLY_NAME}")
+        return row["pluginassemblyid"]
+
+    def _ensure_type(self, assembly_id: str, typename: str) -> str:
+        row = _single(self._dv.rows("plugintypes", "plugintypeid",
+                                    f"typename eq '{typename}' and _pluginassemblyid_value eq {assembly_id}"), typename)
+        if row:
+            print(f"exists   plugintype {typename}")
+            return row["plugintypeid"]
+        type_id = self._dv.create("plugintypes", "plugintypeid", {
+            "typename": typename, "name": typename, "friendlyname": typename.rsplit(".", 1)[-1],
+            "pluginassemblyid@odata.bind": f"/pluginassemblies({assembly_id})"})
+        print(f"created  plugintype {typename}")
+        return type_id
+
+    def _ensure_api(self, api: dict, type_id: str) -> None:
+        name = api["uniquename"]
+        expected = {"bindingtype": 0, "isfunction": False, "isprivate": False, "allowedcustomprocessingsteptype": 0}
+        row = _single(self._dv.rows("customapis", ",".join(["customapiid", "_plugintypeid_value", *expected]),
+                                    f"uniquename eq '{name}'"), name)
+        if row:
+            api_id = row["customapiid"]
+            self._compare(f"customapi {name}", row, {**expected, "_plugintypeid_value": type_id})
+        else:
+            api_id = self._dv.create("customapis", "customapiid", {
+                "uniquename": name, "name": name, "displayname": api["displayname"], "description": api["description"],
+                **expected, "PluginTypeId@odata.bind": f"/plugintypes({type_id})"})
+            print(f"created  customapi {name}")
+        self._ensure_parameters("customapirequestparameters", "customapirequestparameterid", name, api_id,
+                                {n: {"type": t, "isoptional": o} for n, t, o in api["request"]})
+        self._ensure_parameters("customapiresponseproperties", "customapiresponsepropertyid", name, api_id,
+                                {n: {"type": t} for n, t in api["response"]})
+
+    def _ensure_parameters(self, table: str, id_column: str, api: str, api_id: str, parameters: dict[str, dict]) -> None:
+        columns = next(iter(parameters.values()))
+        existing = {row["uniquename"]: row for row in self._dv.rows(
+            table, ",".join(["uniquename", *columns]), f"_customapiid_value eq {api_id}")}
+        for name, values in parameters.items():
+            if name in existing:
+                self._compare(f"{table} {api}.{name}", existing[name], values)
+                continue
+            self._dv.create(table, id_column, {
+                "uniquename": name, "name": f"{api}.{name}", "displayname": name, "description": f"{name} of {api}.",
+                **values, "CustomAPIId@odata.bind": f"/customapis({api_id})"})
+            print(f"created  {table} {api}.{name}")
+        for name in sorted(existing.keys() - parameters.keys()):
+            self._report(f"{table} {api}.{name}: registered but not in the plan")
+
+    def _set_execute_privilege(self, api: str, privilege: str) -> None:
+        row = _required(self._dv.rows("customapis", "customapiid,executeprivilegename", f"uniquename eq '{api}'"), api)
+        if row.get("executeprivilegename") == privilege:
+            print(f"exists   executeprivilegename of {api}")
+            return
+        self._dv.update("customapis", row["customapiid"], {"executeprivilegename": privilege})
+        print(f"updated  executeprivilegename of {api}")
+
+    def _ensure_step(self, type_id: str, step: dict) -> None:
+        label = f"{VALIDATE_REQUEST}: {step['message']} of {REQUEST_TABLE}"
+        message = _required(self._dv.rows("sdkmessages", "sdkmessageid", f"name eq '{step['message']}'"),
+                            f"sdkmessage {step['message']}")["sdkmessageid"]
+        message_filter = _required(self._dv.rows(
+            "sdkmessagefilters", "sdkmessagefilterid",
+            f"primaryobjecttypecode eq '{REQUEST_TABLE}' and _sdkmessageid_value eq {message}"),
+            f"sdkmessagefilter {label}")["sdkmessagefilterid"]
+
+        expected = {"stage": 20, "mode": 0, "rank": 1, "filteringattributes": step["filteringattributes"]}
+        row = _single(self._dv.rows(
+            "sdkmessageprocessingsteps", ",".join(["sdkmessageprocessingstepid", "statecode", *expected]),
+            f"_eventhandler_value eq {type_id} and _sdkmessagefilterid_value eq {message_filter}"), label)
+        if row:
+            step_id = row["sdkmessageprocessingstepid"]
+            self._compare(f"step {label}", row, {**expected, "statecode": 0})
+        else:
+            step_id = self._dv.create("sdkmessageprocessingsteps", "sdkmessageprocessingstepid", {
+                "name": label, **expected, "supporteddeployment": 0, "asyncautodelete": False,
+                "sdkmessageid@odata.bind": f"/sdkmessages({message})",
+                "sdkmessagefilterid@odata.bind": f"/sdkmessagefilters({message_filter})",
+                "eventhandler_plugintype@odata.bind": f"/plugintypes({type_id})"})
+            print(f"created  step {label}")
+
+        if step["preimage"]:
+            self._ensure_image(step_id, label, step["preimage"])
+
+    def _ensure_image(self, step_id: str, label: str, image: dict) -> None:
+        expected = {"imagetype": 0, "attributes": image["attributes"]}
+        alias = image["entityalias"]
+        row = _single(self._dv.rows(
+            "sdkmessageprocessingstepimages", ",".join(expected),
+            f"_sdkmessageprocessingstepid_value eq {step_id} and entityalias eq '{alias}'"), f"image of {label}")
+        if row:
+            self._compare(f"image of {label}", row, expected)
+            return
+        self._dv.create("sdkmessageprocessingstepimages", "sdkmessageprocessingstepimageid", {
+            "name": alias, "entityalias": alias, "messagepropertyname": "Target", **expected,
+            "sdkmessageprocessingstepid@odata.bind": f"/sdkmessageprocessingsteps({step_id})"})
+        print(f"created  image of {label}")
+
+    def _compare(self, what: str, row: dict, expected: dict) -> None:
+        different = [column for column, value in expected.items()
+                     if self._normal(column, row.get(column)) != self._normal(column, value)]
+        if different:
+            self._report(f"{what}: {', '.join(different)}")
+        else:
+            print(f"exists   {what}")
+
+    @staticmethod
+    def _normal(column: str, value):
+        """Attribute lists have no order, and an empty one may come back as null."""
+        return frozenset(filter(None, (value or "").split(","))) if column.endswith("attributes") else value
+
+    def _report(self, difference: str) -> None:
+        self.drift.append(difference)
+        print(f"DRIFT    {difference}")
+
+
+def apply(dll: Path, confirm_env: str | None, execute_privilege_name: str | None) -> int:
+    """Every gate fails closed, and all of them run before the first write."""
+    ok, message = check_token(dll)
+    print(message)
+    if not ok:
+        print("REFUSED: the assembly does not carry the DEV strong-name token. Nothing was changed.", file=sys.stderr)
+        return 1
+    try:
+        if confirm_env != "DEV":
+            raise Refused("--apply requires --confirm-env DEV (verify the target with 'pac org who' first).")
+        url, organization = _target_from_environment()
+        dataverse = Dataverse(url, _azure_token(url))
+        _require_dev(dataverse, organization)
+    except Refused as refusal:
+        print(f"REFUSED: {refusal} Nothing was changed.", file=sys.stderr)
+        return 2
+
+    registration = Registration(dataverse)
+    try:
+        registration.run(dll, execute_privilege_name)
+    except ApplyError as error:
+        print(f"FAILED: {error}\nEarlier changes stay applied; --apply can be run again.", file=sys.stderr)
+        return 1
+    if registration.drift:
+        print(f"INCOMPLETE: {len(registration.drift)} difference(s) to resolve by hand.", file=sys.stderr)
+        return 1
+    print("OK: DEV matches the plan.")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -367,7 +711,7 @@ def main(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--check-token", metavar="DLL", type=Path, help="verify the strong-name token (fail closed)")
     mode.add_argument("--dry-run", action="store_true", help="print the registration plan; no remote calls")
-    mode.add_argument("--apply", action="store_true", help="Phase B (DEV only); see the module docstring")
+    mode.add_argument("--apply", action="store_true", help="register in DEV; see the module docstring")
     parser.add_argument("--dll", type=Path, default=DEFAULT_DLL, help="assembly for --dry-run / --apply")
     parser.add_argument("--execute-privilege-name", help="privilege for al_AssignCaseWork (not yet decided)")
     parser.add_argument("--confirm-env", help="must be DEV for --apply")
@@ -384,26 +728,12 @@ def main(argv: list[str] | None = None) -> int:
             "mode": "dry-run",
             "assembly": str(args.dll),
             "token_check": message,
-            "note": "nothing is read from or written to Dataverse; a DEV upload also needs token_check OK",
+            "note": "nothing is read from or written to Dataverse; --apply also needs token_check OK",
             "plan": build_plan(args.execute_privilege_name),
         }, indent=2))
         return 0
 
-    # --apply: every gate fails closed, and the writes themselves are not implemented in this version.
-    if not os.environ.get("CASEFLOW_DATAVERSE_URL", "").startswith("https://"):
-        print("REFUSED: set CASEFLOW_DATAVERSE_URL (https://...) for the DEV environment.", file=sys.stderr)
-        return 2
-    if args.confirm_env != "DEV":
-        print("REFUSED: --apply requires --confirm-env DEV (verify the target with 'pac org who' first).", file=sys.stderr)
-        return 2
-    ok, message = check_token(args.dll)
-    print(message)
-    if not ok:
-        print("REFUSED: the assembly does not carry the DEV strong-name token.", file=sys.stderr)
-        return 1
-    print("REFUSED: Dataverse writes are not implemented in this version (Phase B pending). Nothing was changed.",
-          file=sys.stderr)
-    return 2
+    return apply(args.dll, args.confirm_env, args.execute_privilege_name)
 
 
 if __name__ == "__main__":

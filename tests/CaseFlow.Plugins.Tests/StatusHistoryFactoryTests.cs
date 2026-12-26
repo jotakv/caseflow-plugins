@@ -58,6 +58,16 @@ public class StatusHistoryFactoryTests
         Assert.StartsWith(RequestId.ToString("D"), Create(number: null, user: UserId).Name);
 
     [Fact]
+    public void Channel_may_be_absent_but_not_invalid()
+    {
+        Assert.Null(WithChannel(null).ActorChannel);
+        Assert.Throws<CaseFlowDomainException>(() => WithChannel((ActorChannel)1));
+
+        static StatusHistoryEntry WithChannel(ActorChannel? channel) => StatusHistoryFactory.Create(RequestId, "CF-000123",
+            RequestStatus.Submitted, RequestStatus.AssignedToOfficer, "AssignOfficer", null, UserId, null, channel, "K1", Now, 1, null);
+    }
+
+    [Fact]
     public void Invalid_entries_are_rejected()
     {
         Action[] invalid =
