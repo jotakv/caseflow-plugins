@@ -626,6 +626,21 @@ namespace CaseFlow.Plugins.AdapterTests
             Assert.All(_db.Calls.Where(c => c.Table == "role"), c => Assert.True(c.Elevated));
         }
 
+        [Theory]
+        [InlineData(null)]
+        [InlineData(ActorChannel.ModelDrivenApp)]
+        [InlineData(ActorChannel.PowerPages)]
+        public void US042_source_channel_is_stamped_for_the_portal_application_user_role(ActorChannel? supplied)
+        {
+            _db.GrantRole(Actor, SecurityRoles.PortalApplicationUser);
+            var target = NewRequest(supplied);
+
+            Run(new ValidateRequest(null, null), RequestMessage("Create", target));
+
+            Assert.Equal(120910000, target.GetAttributeValue<OptionSetValue>(RequestColumns.SourceChannel).Value);
+            Assert.All(_db.Calls.Where(c => c.Table == "role"), c => Assert.True(c.Elevated));
+        }
+
         [Fact]
         public void US042_source_channel_of_internal_callers_is_kept()
         {

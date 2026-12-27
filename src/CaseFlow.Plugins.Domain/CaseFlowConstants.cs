@@ -121,6 +121,9 @@ public static class SecurityRoles
     /// <summary>Held by the Power Pages application user and the integration identities.</summary>
     public const string PortalIntegration = CaseFlowRoleNames.PortalIntegration;
 
+    /// <summary>Built-in Power Pages application user role held by site identities such as # Portals-CaseFlow 3.</summary>
+    public const string PortalApplicationUser = "Portal Application User";
+
     /// <summary>Platform role, accepted by the operations deployed in DEV.</summary>
     public const string SystemAdministrator = "System Administrator";
 }

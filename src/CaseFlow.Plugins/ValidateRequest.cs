@@ -54,7 +54,7 @@ namespace CaseFlow.Plugins
         private static void StampSourceChannel(ILocalPluginContext local, IPluginExecutionContext ctx, Entity target)
         {
             var sys = local.OrgSvcFactory.CreateOrganizationService(null); // the caller may not be able to read roles
-            var isPortalCaller = Common.HasAnyRole(sys, ctx.InitiatingUserId, SecurityRoles.PortalIntegration);
+            var isPortalCaller = Common.HasAnyRole(sys, ctx.InitiatingUserId, SecurityRoles.PortalIntegration, SecurityRoles.PortalApplicationUser);
             var supplied = Common.Choice<ActorChannel>(target, RequestColumns.SourceChannel);
             var channel = RequestValidationRules.ResolveCreateSourceChannel(isPortalCaller, supplied);
             if (channel == supplied) return;

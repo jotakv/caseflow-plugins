@@ -119,7 +119,7 @@ A write is trusted only when the server-side `ParentContext` chain contains `al_
 `al_AssignCaseWork`, `al_SubmitWorkReport`, `al_PublishResolution` or `al_RequestAdditionalInfo`. `Depth`
 and caller input are never used. Any other Update of a server-owned column is refused.
 
-On Create by a holder of `CaseFlow - Portal & Integration`, `al_sourcechannel` is always set to Power Pages
+On Create by a holder of `CaseFlow - Portal & Integration` or `Portal Application User`, `al_sourcechannel` is always set to Power Pages
 (`120910000`), whatever the payload says. Other callers keep the value they send.
 
 ## Signing and DEV
@@ -161,7 +161,7 @@ drift is documented, not resolved here.
   call, not real privileges, locking or nested pipelines.
 - **`al_resolution.al_ispublished`** is not in `caseflow.yaml` and is documented as pending deployment in DEV.
   Until it exists, `Close` fails with `CASEFLOW_INFRASTRUCTURE`.
-- **`al_sourcechannel` stamping** applies to every holder of `CaseFlow - Portal & Integration`, including flow and
+- **`al_sourcechannel` stamping** applies to every holder of `CaseFlow - Portal & Integration` or `Portal Application User`, including flow and
   integration identities, and the column is not protected on Update.
 - **`ExpectedRowVersion` / `CurrentRowVersion` / `WorkItemId`** are additive proposals still awaiting approval
   (`KB-US-04.1-R01`).
