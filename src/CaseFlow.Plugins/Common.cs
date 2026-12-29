@@ -128,6 +128,18 @@ namespace CaseFlow.Plugins
                 Fail("AUTHORIZATION", "The caller has no access to change this request.");
         }
 
+        /// <summary>Refuses a user who could not read this al_request with their own privileges (roles without Write on it).</summary>
+        public static void RequireRequestReadAccess(IOrganizationService sys, Guid userId, Guid requestId)
+        {
+            var response = (RetrievePrincipalAccessResponse)sys.Execute(new RetrievePrincipalAccessRequest
+            {
+                Principal = new EntityReference(SystemUser, userId),
+                Target = new EntityReference(Tables.Request, requestId),
+            });
+            if ((response.AccessRights & AccessRights.ReadAccess) == 0)
+                Fail("AUTHORIZATION", "The caller has no access to this request.");
+        }
+
         /// <summary>True if the user is the assignee of the assignment, or a member of its assignee team.</summary>
         public static bool IsAssignee(IOrganizationService sys, Guid userId, Entity assignment)
         {

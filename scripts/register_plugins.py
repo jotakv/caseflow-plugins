@@ -279,9 +279,9 @@ def check_token(dll: Path) -> tuple[bool, str]:
 
 # ---------------------------------------------------------------------------------------------------
 # Registration spec, shared by --dry-run and --apply. customapi request/response parameter Type codes:
-# 0 Boolean, 7 Integer, 10 String, 12 Guid. Step stage 20 = PreOperation, mode 0 = synchronous.
+# 0 Boolean, 1 DateTime, 7 Integer, 10 String, 12 Guid. Step stage 20 = PreOperation, mode 0 = synchronous.
 
-TYPE_NAMES = {0: "Boolean", 7: "Integer", 10: "String", 12: "Guid"}
+TYPE_NAMES = {0: "Boolean", 1: "DateTime", 7: "Integer", 10: "String", 12: "Guid"}
 
 # request: (uniquename, type, isoptional); response: (uniquename, type).
 CUSTOM_APIS = [
@@ -336,33 +336,88 @@ CUSTOM_APIS = [
         "request": [("WorkReportId", 12, False), ("ClientOperationId", 10, True), ("CorrelationId", 10, True)],
         "response": [("Success", 0), ("WorkReportId", 12), ("VersionNumber", 7), ("WasDuplicate", 0)],
     },
+    {
+        # US-04.4 section 3.3: contract still a [PROPUESTA] pending Gate 1.
+        "uniquename": "al_ReviewWorkReport",
+        "plugintype": "CaseFlow.Plugins.ReviewWorkReport",
+        "displayname": "AL Review Work Report",
+        "description": "Accepts or returns a submitted work report and moves the request (US-04.4). Idempotent per report.",
+        "request": [
+            ("WorkReportId", 12, False),
+            ("ReviewDecision", 7, False),
+            ("Comments", 10, False),
+            ("ReturnReason", 10, True),
+            ("OperationKey", 10, False),
+            ("CorrelationId", 10, True),
+        ],
+        "response": [("Success", 0), ("ReviewId", 12), ("WorkItemStatus", 7), ("RequestStatus", 7), ("WasDuplicate", 0)],
+    },
+    {
+        "uniquename": "al_PublishResolution",
+        "plugintype": "CaseFlow.Plugins.PublishResolution",
+        "displayname": "AL Publish Resolution",
+        "description": "Publishes the final decision of a request and resolves it (US-04.5). Idempotent by OperationKey.",
+        "request": [
+            ("RequestId", 12, False),
+            ("Decision", 7, False),
+            ("Reason", 10, False),
+            ("PublicMessage", 10, False),
+            ("InternalNotes", 10, True),
+            ("EffectiveFrom", 1, True),
+            ("EffectiveTo", 1, True),
+            ("OperationKey", 10, False),
+            ("CorrelationId", 10, True),
+        ],
+        "response": [("Success", 0), ("ResolutionId", 12), ("VersionNumber", 7), ("WasDuplicate", 0)],
+    },
 ]
 
 VALIDATE_REQUEST = "CaseFlow.Plugins.ValidateRequest"
 REQUEST_TABLE = "al_request"
-
-SERVER_OWNED_REQUEST_COLUMNS = [
-    "al_requeststatus", "al_submittedon", "al_resolvedon", "al_closedon", "al_laststatuschangedon",
-]
 
 PRE_IMAGE_COLUMNS = [
     "al_requeststatus", "ownerid", "al_requesttypeid", "al_applicantcontactid", "al_submittedon",
     "al_resolvedon", "al_closedon", "al_sourcechannel", "statecode",
 ]
 
-
-STEPS = [
-    {"message": "Create", "filteringattributes": None, "preimage": None},
-    {"message": "Update", "filteringattributes": ",".join(SERVER_OWNED_REQUEST_COLUMNS),
-     "preimage": {"entityalias": "PreImage", "attributes": ",".join(PRE_IMAGE_COLUMNS)}},
+# US-04.2 validation steps: (plug-in type, table, pre-image attributes for Update and Delete).
+# Update has no filtering attributes: the post-resolution and post-submit locks apply to every column, and Assign and
+# SetState reach Update as ownerid and statecode.
+# Phase 1 covers tables whose Custom APIs exist in DEV. Phase 2 (al_review, al_resolution) would leave no way to
+# record a review or a resolution until al_ReviewWorkReport and al_PublishResolution are registered, so it is only
+# planned with --with-review-resolution.
+VALIDATIONS = [
+    (VALIDATE_REQUEST, REQUEST_TABLE, PRE_IMAGE_COLUMNS, 1),
+    ("CaseFlow.Plugins.ValidateWorkItem", "al_workitem", ["al_workitemstatus", "al_requestid"], 1),
+    ("CaseFlow.Plugins.ValidateWorkReport", "al_workreport", ["al_reportstatus", "al_workitemid"], 1),
+    ("CaseFlow.Plugins.ValidateAssignment", "al_assignment",
+     ["al_assigneeuserid", "al_assigneeteamid", "al_assignmentrole", "al_workitemid"], 1),
+    ("CaseFlow.Plugins.ValidateReview", "al_review", ["al_reviewdecision"], 2),
+    ("CaseFlow.Plugins.ValidateResolution", "al_resolution", ["al_ispublished"], 2),
 ]
+
+
+def steps(with_review_resolution: bool = False) -> list[dict]:
+    """PreOperation steps in registration order. Every Custom API above must be right before any of these exist."""
+    result = []
+    for plugintype, table, image_columns, phase in VALIDATIONS:
+        if phase == 2 and not with_review_resolution:
+            continue
+        image = {"entityalias": "PreImage", "attributes": ",".join(image_columns)}
+        for message in ("Create", "Update", "Delete"):
+            result.append({"plugintype": plugintype, "table": table, "message": message, "filteringattributes": None,
+                           "preimage": None if message == "Create" else image})
+    return result
+
+
+STEPS = steps()
 
 
 def _type_label(code: int) -> str:
     return f"{TYPE_NAMES[code]} ({code})"
 
 
-def build_plan(execute_privilege_name: str | None) -> list[dict]:
+def build_plan(execute_privilege_name: str | None, with_review_resolution: bool = False) -> list[dict]:
     plan = [{
         "action": "update pluginassembly content",
         "match": {"name": ASSEMBLY_NAME, "publickeytoken": EXPECTED_TOKEN, "solution": SOLUTION},
@@ -392,18 +447,23 @@ def build_plan(execute_privilege_name: str | None) -> list[dict]:
         "value": execute_privilege_name or "UNDECIDED: pass --execute-privilege-name (G-15)",
     })
     # Last: once these steps exist, only the Custom APIs above can write the server-owned columns.
-    plan.append({"action": "create plugintype if missing", "match": {"typename": VALIDATE_REQUEST}})
-    for step in STEPS:
-        values = {"stage": "PreOperation (20)", "mode": "Synchronous (0)", "rank": 1, "solution": SOLUTION}
-        if step["filteringattributes"]:
-            values["filteringattributes"] = step["filteringattributes"]
+    planned_types = []
+    for step in steps(with_review_resolution):
+        if step["plugintype"] not in planned_types:
+            planned_types.append(step["plugintype"])
+            plan.append({"action": "create plugintype if missing", "match": {"typename": step["plugintype"]}})
+        values = {"stage": "PreOperation (20)", "mode": "Synchronous (0)", "rank": 1, "solution": SOLUTION,
+                  "filteringattributes": step["filteringattributes"] or "none (every column)"}
         if step["preimage"]:
             values["preimage"] = step["preimage"]
         plan.append({
-            "action": "create sdkmessageprocessingstep if missing",
-            "match": {"plugintype": VALIDATE_REQUEST, "message": step["message"], "entity": REQUEST_TABLE},
+            "action": "create sdkmessageprocessingstep if missing; update filteringattributes and image attributes in place",
+            "match": {"plugintype": step["plugintype"], "message": step["message"], "entity": step["table"]},
             "values": values,
         })
+    if not with_review_resolution:
+        plan.append({"action": "skip al_review and al_resolution steps",
+                     "value": "pass --with-review-resolution once al_ReviewWorkReport and al_PublishResolution exist"})
     return plan
 
 
@@ -536,8 +596,9 @@ def _required(rows: list[dict], what: str) -> dict:
 class Registration:
     """Applies the plan. Creates what is missing; existing rows that differ are reported as drift, not changed."""
 
-    def __init__(self, dataverse: Dataverse):
+    def __init__(self, dataverse: Dataverse, with_review_resolution: bool = False):
         self._dv = dataverse
+        self._with_review_resolution = with_review_resolution
         self.drift: list[str] = []
 
     def run(self, dll: Path, execute_privilege_name: str | None) -> None:
@@ -548,11 +609,13 @@ class Registration:
             self._set_execute_privilege("al_AssignCaseWork", execute_privilege_name)
         if self.drift:
             # The steps close every other route to the server-owned columns, so the APIs must be right first.
-            print("SKIPPED  ValidateRequest steps, until the differences are resolved")
+            print("SKIPPED  validation steps, until the differences are resolved")
             return
-        type_id = self._ensure_type(assembly_id, VALIDATE_REQUEST)
-        for step in STEPS:
-            self._ensure_step(type_id, step)
+        type_ids: dict[str, str] = {}
+        for step in steps(self._with_review_resolution):
+            if step["plugintype"] not in type_ids:
+                type_ids[step["plugintype"]] = self._ensure_type(assembly_id, step["plugintype"])
+            self._ensure_step(type_ids[step["plugintype"]], step)
 
     def _update_assembly(self, dll: Path) -> str:
         row = _required(self._dv.rows("pluginassemblies", "pluginassemblyid,publickeytoken", f"name eq '{ASSEMBLY_NAME}'"),
@@ -618,12 +681,13 @@ class Registration:
         print(f"updated  executeprivilegename of {api}")
 
     def _ensure_step(self, type_id: str, step: dict) -> None:
-        label = f"{VALIDATE_REQUEST}: {step['message']} of {REQUEST_TABLE}"
+        table = step["table"]
+        label = f"{step['plugintype']}: {step['message']} of {table}"
         message = _required(self._dv.rows("sdkmessages", "sdkmessageid", f"name eq '{step['message']}'"),
                             f"sdkmessage {step['message']}")["sdkmessageid"]
         message_filter = _required(self._dv.rows(
             "sdkmessagefilters", "sdkmessagefilterid",
-            f"primaryobjecttypecode eq '{REQUEST_TABLE}' and _sdkmessageid_value eq {message}"),
+            f"primaryobjecttypecode eq '{table}' and _sdkmessageid_value eq {message}"),
             f"sdkmessagefilter {label}")["sdkmessagefilterid"]
 
         expected = {"stage": 20, "mode": 0, "rank": 1, "filteringattributes": step["filteringattributes"]}
@@ -632,6 +696,12 @@ class Registration:
             f"_eventhandler_value eq {type_id} and _sdkmessagefilterid_value eq {message_filter}"), label)
         if row:
             step_id = row["sdkmessageprocessingstepid"]
+            # The plan owns the filter: widening it (US-04.2) is applied, not reported.
+            if self._normal("filteringattributes", row.get("filteringattributes")) != \
+                    self._normal("filteringattributes", step["filteringattributes"]):
+                self._dv.update("sdkmessageprocessingsteps", step_id, {"filteringattributes": step["filteringattributes"]})
+                print(f"updated  filteringattributes of step {label}")
+                row = {**row, "filteringattributes": step["filteringattributes"]}
             self._compare(f"step {label}", row, {**expected, "statecode": 0})
         else:
             step_id = self._dv.create("sdkmessageprocessingsteps", "sdkmessageprocessingstepid", {
@@ -648,9 +718,14 @@ class Registration:
         expected = {"imagetype": 0, "attributes": image["attributes"]}
         alias = image["entityalias"]
         row = _single(self._dv.rows(
-            "sdkmessageprocessingstepimages", ",".join(expected),
+            "sdkmessageprocessingstepimages", ",".join(["sdkmessageprocessingstepimageid", *expected]),
             f"_sdkmessageprocessingstepid_value eq {step_id} and entityalias eq '{alias}'"), f"image of {label}")
         if row:
+            if self._normal("attributes", row.get("attributes")) != self._normal("attributes", image["attributes"]):
+                self._dv.update("sdkmessageprocessingstepimages", row["sdkmessageprocessingstepimageid"],
+                                {"attributes": image["attributes"]})
+                print(f"updated  attributes of image of {label}")
+                row = {**row, "attributes": image["attributes"]}
             self._compare(f"image of {label}", row, expected)
             return
         self._dv.create("sdkmessageprocessingstepimages", "sdkmessageprocessingstepimageid", {
@@ -676,7 +751,8 @@ class Registration:
         print(f"DRIFT    {difference}")
 
 
-def apply(dll: Path, confirm_env: str | None, execute_privilege_name: str | None) -> int:
+def apply(dll: Path, confirm_env: str | None, execute_privilege_name: str | None,
+          with_review_resolution: bool = False) -> int:
     """Every gate fails closed, and all of them run before the first write."""
     ok, message = check_token(dll)
     print(message)
@@ -693,7 +769,7 @@ def apply(dll: Path, confirm_env: str | None, execute_privilege_name: str | None
         print(f"REFUSED: {refusal} Nothing was changed.", file=sys.stderr)
         return 2
 
-    registration = Registration(dataverse)
+    registration = Registration(dataverse, with_review_resolution)
     try:
         registration.run(dll, execute_privilege_name)
     except ApplyError as error:
@@ -715,6 +791,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dll", type=Path, default=DEFAULT_DLL, help="assembly for --dry-run / --apply")
     parser.add_argument("--execute-privilege-name", help="privilege for al_AssignCaseWork (not yet decided)")
     parser.add_argument("--confirm-env", help="must be DEV for --apply")
+    parser.add_argument("--with-review-resolution", action="store_true",
+                        help="also plan the al_review and al_resolution steps (needs their Custom APIs)")
     args = parser.parse_args(argv)
 
     if args.check_token is not None:
@@ -729,11 +807,11 @@ def main(argv: list[str] | None = None) -> int:
             "assembly": str(args.dll),
             "token_check": message,
             "note": "nothing is read from or written to Dataverse; --apply also needs token_check OK",
-            "plan": build_plan(args.execute_privilege_name),
+            "plan": build_plan(args.execute_privilege_name, args.with_review_resolution),
         }, indent=2))
         return 0
 
-    return apply(args.dll, args.confirm_env, args.execute_privilege_name)
+    return apply(args.dll, args.confirm_env, args.execute_privilege_name, args.with_review_resolution)
 
 
 if __name__ == "__main__":

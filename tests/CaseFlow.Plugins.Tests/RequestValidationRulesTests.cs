@@ -105,6 +105,10 @@ public class RequestValidationRulesTests
     [InlineData("al_resolvedon")]
     [InlineData("al_closedon")]
     [InlineData("al_laststatuschangedon")]
+    [InlineData("al_requestnumber")]
+    [InlineData("ownerid")]
+    [InlineData("statecode")]
+    [InlineData("statuscode")]
     [InlineData("AL_RequestStatus")]
     public void Server_owned_column_is_writable_only_in_a_trusted_context(string column)
     {
@@ -118,4 +122,70 @@ public class RequestValidationRulesTests
     [Fact]
     public void Ordinary_update_is_accepted() =>
         Assert.True(RequestValidationRules.ValidateUpdate(["al_name", "al_description"], isTrustedCustomApiContext: false).IsValid);
+
+    // ---- US-04.2: post-resolution lock, frozen identity, Delete
+
+    private static RequestUpdateInput Update(RequestStatus? current, params string[] columns) =>
+        new() { Columns = columns, CurrentStatus = current };
+
+    [Fact]
+    public void Last_status_change_date_is_refused_on_create() =>
+        AssertSingleError(Valid with { LastStatusChangedOn = Now }, ErrorCodes.Unauthorized, "al_laststatuschangedon");
+
+    [Theory]
+    [InlineData(RequestStatus.Approved)]
+    [InlineData(RequestStatus.Rejected)]
+    [InlineData(RequestStatus.Closed)]
+    public void Resolved_request_cannot_be_edited(RequestStatus status)
+    {
+        var result = RequestValidationRules.ValidateUpdate(Update(status, "al_description"));
+        Assert.Equal((ErrorCodes.PreconditionFailed, "al_requeststatus"), (Assert.Single(result.Errors).Code, result.Errors[0].Field));
+
+        Assert.True(RequestValidationRules.ValidateUpdate(Update(status, "modifiedon", "al_requestid")).IsValid);
+        Assert.True(RequestValidationRules.ValidateUpdate(Update(status, "al_description") with { IsTrustedCustomApiContext = true }).IsValid);
+    }
+
+    [Theory]
+    [InlineData(RequestStatus.Approved, "ownerid")]
+    [InlineData(RequestStatus.InProgress, "statecode")]
+    public void Assign_and_set_state_arrive_as_update_and_are_refused(RequestStatus status, string column)
+    {
+        var result = RequestValidationRules.ValidateUpdate(Update(status, column));
+        Assert.Equal((ErrorCodes.Unauthorized, column), (Assert.Single(result.Errors).Code, result.Errors[0].Field));
+    }
+
+    [Theory]
+    [InlineData("al_applicantcontactid")]
+    [InlineData("al_applicantaccountid")]
+    [InlineData("al_requesttypeid")]
+    [InlineData("al_sourcechannel")]
+    [InlineData("al_receivedon")]
+    public void Case_identity_is_frozen_once_submitted(string column)
+    {
+        Assert.True(RequestValidationRules.ValidateUpdate(Update(RequestStatus.Draft, column)).IsValid);
+        Assert.True(RequestValidationRules.ValidateUpdate(Update(null, column)).IsValid);
+
+        var result = RequestValidationRules.ValidateUpdate(Update(RequestStatus.Submitted, column));
+        Assert.Equal((ErrorCodes.PreconditionFailed, column), (Assert.Single(result.Errors).Code, result.Errors[0].Field));
+    }
+
+    [Fact]
+    public void Submitted_request_keeps_its_description_and_priority_editable() =>
+        Assert.True(RequestValidationRules.ValidateUpdate(Update(RequestStatus.InReview, "al_description", "al_priority")).IsValid);
+
+    [Fact]
+    public void Portal_cannot_change_the_source_channel_of_a_draft()
+    {
+        var result = RequestValidationRules.ValidateUpdate(Update(RequestStatus.Draft, "al_sourcechannel") with { IsPortalCaller = true });
+        Assert.Equal((ErrorCodes.Unauthorized, "al_sourcechannel"), (Assert.Single(result.Errors).Code, result.Errors[0].Field));
+    }
+
+    [Fact]
+    public void Only_a_draft_request_can_be_deleted()
+    {
+        Assert.True(RequestValidationRules.ValidateDelete(RequestStatus.Draft, false).IsValid);
+        Assert.True(RequestValidationRules.ValidateDelete(null, false).IsValid);
+        Assert.Equal(ErrorCodes.PreconditionFailed, Assert.Single(RequestValidationRules.ValidateDelete(RequestStatus.Submitted, false).Errors).Code);
+        Assert.True(RequestValidationRules.ValidateDelete(RequestStatus.Closed, true).IsValid);
+    }
 }

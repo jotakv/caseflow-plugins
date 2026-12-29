@@ -12,11 +12,16 @@ namespace CaseFlow.Plugins
     /// input are never used. The chain does not depend on the identity of the write, so the elevated writes of
     /// al_AssignCaseWork, al_TransitionRequestStatus and al_SubmitWorkReport pass while direct Updates of
     /// server-owned columns are refused. On Create by the portal identity it also stamps al_sourcechannel.
-    /// Register Update with a pre-image named "PreImage".
+    /// Update also freezes the case once it is resolved and its identity once it is submitted; Delete keeps every
+    /// request that is not a draft (System Administrator excepted).
+    /// Register Update and Delete with a pre-image named "PreImage" holding <see cref="PreImageColumns"/>.
     /// </summary>
     public class ValidateRequest : PluginBase
     {
         public const string PreImageName = "PreImage";
+
+        /// <summary>Columns the Update and Delete pre-image must hold.</summary>
+        public static readonly string[] PreImageColumns = { RequestColumns.RequestStatus };
 
         private static readonly HashSet<string> TrustedMessages =
             new HashSet<string>(CustomApiNames.TrustedForRequestWrites, StringComparer.OrdinalIgnoreCase);
@@ -32,11 +37,18 @@ namespace CaseFlow.Plugins
             var ctx = local.PluginExecutionContext;
 
             if (!string.Equals(ctx.PrimaryEntityName, Tables.Request, StringComparison.OrdinalIgnoreCase)
-                || !ctx.InputParameters.Contains("Target")
-                || !(ctx.InputParameters["Target"] is Entity target))
+                || !ctx.InputParameters.Contains("Target"))
             {
                 return;
             }
+
+            if (ctx.MessageName == "Delete" && ctx.InputParameters["Target"] is EntityReference deleted)
+            {
+                ValidateDelete(local, ctx, deleted);
+                return;
+            }
+
+            if (!(ctx.InputParameters["Target"] is Entity target)) return;
 
             switch (ctx.MessageName)
             {
@@ -86,6 +98,7 @@ namespace CaseFlow.Plugins
                 RequestStatus = (RequestStatus?)target.GetAttributeValue<OptionSetValue>(RequestColumns.RequestStatus)?.Value,
                 SourceChannel = (ActorChannel?)target.GetAttributeValue<OptionSetValue>(RequestColumns.SourceChannel)?.Value,
                 SubmittedOn = target.GetAttributeValue<DateTime?>(RequestColumns.SubmittedOn),
+                LastStatusChangedOn = target.GetAttributeValue<DateTime?>(RequestColumns.LastStatusChangedOn),
                 ResolvedOn = target.GetAttributeValue<DateTime?>(RequestColumns.ResolvedOn),
                 ClosedOn = target.GetAttributeValue<DateTime?>(RequestColumns.ClosedOn),
                 RequestType = LoadRequestType(svc, target.GetAttributeValue<EntityReference>(RequestColumns.RequestTypeId)),
@@ -96,13 +109,56 @@ namespace CaseFlow.Plugins
 
         private static void ValidateUpdate(ILocalPluginContext local, IPluginExecutionContext ctx, Entity target)
         {
-            // Presence in Target is what counts (an explicit null clears a column). The pre-image is read for the
-            // trace and for the US-04.2 rules not yet implemented (immutability, post-resolution locks).
-            var hasPreImage = ctx.PreEntityImages.Contains(PreImageName) && ctx.PreEntityImages[PreImageName] != null;
+            // Presence in Target is what counts (an explicit null clears a column).
             var trusted = IsTrustedCustomApiContext(ctx);
-            local.Trace($"al_request Update columns={target.Attributes.Count} preImage={hasPreImage} trusted={trusted}");
+            var columns = target.Attributes.Keys.ToArray();
+            local.Trace($"al_request Update columns={columns.Length} trusted={trusted}");
+            if (trusted) return;
 
-            RequestValidationRules.ValidateUpdate(target.Attributes.Keys.ToArray(), trusted).ThrowIfInvalid();
+            var current = Current(local, ctx, target.Id);
+            var sendsChannel = columns.Contains(RequestColumns.SourceChannel, StringComparer.OrdinalIgnoreCase);
+            RequestValidationRules.ValidateUpdate(new RequestUpdateInput
+            {
+                Columns = columns,
+                IsTrustedCustomApiContext = false,
+                CurrentStatus = current == null ? null : Common.Choice<RequestStatus>(current, RequestColumns.RequestStatus),
+                IsPortalCaller = sendsChannel && IsPortalCaller(local, ctx),
+            }).ThrowIfInvalid();
+        }
+
+        private static void ValidateDelete(ILocalPluginContext local, IPluginExecutionContext ctx, EntityReference deleted)
+        {
+            var current = Current(local, ctx, deleted.Id);
+            var status = current == null ? null : Common.Choice<RequestStatus>(current, RequestColumns.RequestStatus);
+            if ((status ?? RequestStatus.Draft) == RequestStatus.Draft) return;
+
+            var sys = local.OrgSvcFactory.CreateOrganizationService(null);
+            var isSystemAdministrator = Common.HasAnyRole(sys, ctx.InitiatingUserId, SecurityRoles.SystemAdministrator);
+            RequestValidationRules.ValidateDelete(status, isSystemAdministrator).ThrowIfInvalid();
+        }
+
+        /// <summary>The pre-image, or an elevated read when the step was registered without it.</summary>
+        private static Entity Current(ILocalPluginContext local, IPluginExecutionContext ctx, Guid id)
+        {
+            if (ctx.PreEntityImages.Contains(PreImageName) && ctx.PreEntityImages[PreImageName] != null)
+            {
+                return ctx.PreEntityImages[PreImageName];
+            }
+
+            local.Trace($"al_request: no {PreImageName}, reading the row");
+            var sys = local.OrgSvcFactory.CreateOrganizationService(null);
+            return sys.RetrieveMultiple(new QueryExpression(Tables.Request)
+            {
+                ColumnSet = new ColumnSet(PreImageColumns),
+                Criteria = { Conditions = { new ConditionExpression(RequestColumns.Id, ConditionOperator.Equal, id) } },
+                TopCount = 1,
+            }).Entities.FirstOrDefault();
+        }
+
+        private static bool IsPortalCaller(ILocalPluginContext local, IPluginExecutionContext ctx)
+        {
+            var sys = local.OrgSvcFactory.CreateOrganizationService(null);
+            return Common.HasAnyRole(sys, ctx.InitiatingUserId, SecurityRoles.PortalIntegration, SecurityRoles.PortalApplicationUser);
         }
 
         private static RequestTypeSnapshot LoadRequestType(IOrganizationService svc, EntityReference reference)

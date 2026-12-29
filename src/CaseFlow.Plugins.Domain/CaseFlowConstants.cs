@@ -68,6 +68,20 @@ public enum WorkReportStatus
     Superseded = 120910003,
 }
 
+/// <summary>Global Choice <c>al_reviewdecision</c>.</summary>
+public enum ReviewDecision
+{
+    Accepted = 120910000,
+    ReturnedForCorrection = 120910001,
+}
+
+/// <summary>Global Choice <c>al_decision</c> of <c>al_resolution</c>.</summary>
+public enum ResolutionDecision
+{
+    Approved = 120910000,
+    Rejected = 120910001,
+}
+
 /// <summary>
 /// Global Choice <c>al_workresult</c> (column <c>al_result</c>). The values are the contract; the schema labels
 /// are Positive, Negative, Conditional and Inconclusive, in this order.
@@ -149,6 +163,41 @@ public static class CustomApiNames
         SubmitWorkReport,
         PublishResolution,
         RequestAdditionalInfo,
+        ReviewWorkReport,
+    ]);
+
+    /// <summary>Custom APIs that may write al_workitem outside the ordinary columns (US-04.2).</summary>
+    public static IReadOnlyList<string> TrustedForWorkItemWrites { get; } = Array.AsReadOnly(
+    [
+        AssignCaseWork,
+        TransitionRequestStatus,
+        SubmitWorkReport,
+        ReviewWorkReport,
+    ]);
+
+    /// <summary>Custom APIs that may submit, accept or supersede al_workreport rows (US-04.2, US-04.4).</summary>
+    public static IReadOnlyList<string> TrustedForWorkReportWrites { get; } = Array.AsReadOnly(
+    [
+        SubmitWorkReport,
+        ReviewWorkReport,
+    ]);
+
+    /// <summary>The only Custom API that creates or changes al_assignment rows (US-04.3).</summary>
+    public static IReadOnlyList<string> TrustedForAssignmentWrites { get; } = Array.AsReadOnly(
+    [
+        AssignCaseWork,
+    ]);
+
+    /// <summary>The only Custom API that creates al_review rows (US-04.4).</summary>
+    public static IReadOnlyList<string> TrustedForReviewWrites { get; } = Array.AsReadOnly(
+    [
+        ReviewWorkReport,
+    ]);
+
+    /// <summary>The only Custom API that creates or changes al_resolution rows (US-04.5).</summary>
+    public static IReadOnlyList<string> TrustedForResolutionWrites { get; } = Array.AsReadOnly(
+    [
+        PublishResolution,
     ]);
 }
 
@@ -161,7 +210,45 @@ public static class Tables
     public const string StatusHistory = "al_statushistory";
     public const string WorkReport = "al_workreport";
     public const string Resolution = "al_resolution";
+    public const string Review = "al_review";
     public const string CommunicationLog = "al_communicationlog";
+    public const string InformationRequest = "al_informationrequest";
+}
+
+/// <summary>Global Choice <c>al_informationstatus</c> of <c>al_informationrequest</c>.</summary>
+public enum InformationRequestStatus
+{
+    Open = 120910000,
+    Responded = 120910001,
+    Cancelled = 120910002,
+    Expired = 120910003,
+}
+
+public static class InformationRequestColumns
+{
+    public const string Id = "al_informationrequestid";
+    public const string RequestId = "al_requestid";
+    public const string Status = "al_informationstatus";
+}
+
+/// <summary>Platform columns present on every user- or organization-owned table.</summary>
+public static class PlatformColumns
+{
+    public const string OwnerId = "ownerid";
+    public const string StateCode = "statecode";
+    public const string StatusCode = "statuscode";
+
+    /// <summary>Columns the platform may add to a Target on its own; they are never business changes.</summary>
+    public static IReadOnlyList<string> NonBusiness { get; } = Array.AsReadOnly(
+    [
+        "modifiedon",
+        "modifiedby",
+        "modifiedonbehalfby",
+        "overriddencreatedon",
+        "importsequencenumber",
+        "timezoneruleversionnumber",
+        "utcconversiontimezonecode",
+    ]);
 }
 
 public static class RequestColumns
@@ -172,6 +259,7 @@ public static class RequestColumns
     public const string RequestNumber = "al_requestnumber";
     public const string RequestTypeId = "al_requesttypeid";
     public const string ApplicantContactId = "al_applicantcontactid";
+    public const string ApplicantAccountId = "al_applicantaccountid";
     public const string SourceChannel = "al_sourcechannel";
     public const string Priority = "al_priority";
     public const string RequestStatus = "al_requeststatus";
@@ -219,11 +307,13 @@ public static class WorkItemColumns
     public const string AssignedOn = "al_assignedon";
     public const string StartedOn = "al_startedon";
     public const string SubmittedOn = "al_submittedon";
+    public const string CompletedOn = "al_completedon";
 }
 
 public static class WorkReportColumns
 {
     public const string Id = "al_workreportid";
+    public const string Name = "al_name";
     public const string WorkItemId = "al_workitemid";
     public const string ReportStatus = "al_reportstatus";
     public const string VersionNumber = "al_versionnumber";
@@ -231,6 +321,7 @@ public static class WorkReportColumns
     public const string Result = "al_result";
     public const string Summary = "al_summary";
     public const string Findings = "al_findings";
+    public const string Recommendation = "al_recommendation";
     public const string AuthorUserId = "al_authoruserid";
     public const string SupersedesReportId = "al_supersedesreportid";
     public const string SubmittedOn = "al_submittedon";
@@ -239,9 +330,33 @@ public static class WorkReportColumns
 public static class ResolutionColumns
 {
     public const string Id = "al_resolutionid";
+    public const string Name = "al_name";
+    public const string Reason = "al_reason";
+    public const string PublicMessage = "al_publicmessage";
+    public const string InternalNotes = "al_internalnotes";
     public const string RequestId = "al_requestid";
     public const string IsCurrent = "al_iscurrent";
     public const string IsPublished = "al_ispublished";
+    public const string PublishedOn = "al_publishedon";
+    public const string Decision = "al_decision";
+    public const string DecidedByUserId = "al_decidedbyuserid";
+    public const string DecidedOn = "al_decidedon";
+    public const string EffectiveFrom = "al_effectivefrom";
+    public const string EffectiveTo = "al_effectiveto";
+    public const string VersionNumber = "al_versionnumber";
+    public const string SupersedesResolutionId = "al_supersedesresolutionid";
+}
+
+public static class ReviewColumns
+{
+    public const string Id = "al_reviewid";
+    public const string Name = "al_name";
+    public const string Comments = "al_comments";
+    public const string WorkReportId = "al_workreportid";
+    public const string ReviewDecision = "al_reviewdecision";
+    public const string ReturnReason = "al_returnreason";
+    public const string ReviewerUserId = "al_revieweruserid";
+    public const string ReviewedOn = "al_reviewedon";
 }
 
 public static class CommunicationLogColumns
@@ -282,4 +397,6 @@ public static class MaxLengths
     public const int ClientOperationId = 100;
     public const int AssignmentName = 150;
     public const int Reason = 4000;
+    public const int ResolutionText = 4000;
+    public const int RecordName = 150;
 }
