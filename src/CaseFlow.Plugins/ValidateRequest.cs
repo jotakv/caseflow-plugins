@@ -54,6 +54,7 @@ namespace CaseFlow.Plugins
             {
                 case "Create":
                     StampSourceChannel(local, ctx, target);
+                    BindPortalApplicant(local, ctx, target);
                     ValidateCreate(local.PluginUserService, target);
                     break;
                 case "Update":
@@ -116,6 +117,17 @@ namespace CaseFlow.Plugins
             if (trusted) return;
 
             var current = Current(local, ctx, target.Id);
+            var sessionContact = PortalSessionContact(local, ctx);
+            if (sessionContact != null)
+            {
+                if (!TryPortalSubmit(local, ctx, target, columns, current, sessionContact.Value))
+                    PortalSubmitRules.RefuseOtherPortalUpdate().ThrowIfInvalid();
+                return;
+            }
+
+            // Fail closed: the Power Pages identity without a verifiable session contact cannot update a request.
+            if (IsPortalApplicationUser(local, ctx)) PortalSubmitRules.RefuseOtherPortalUpdate().ThrowIfInvalid();
+
             var sendsChannel = columns.Contains(RequestColumns.SourceChannel, StringComparer.OrdinalIgnoreCase);
             RequestValidationRules.ValidateUpdate(new RequestUpdateInput
             {
@@ -153,6 +165,86 @@ namespace CaseFlow.Plugins
                 Criteria = { Conditions = { new ConditionExpression(RequestColumns.Id, ConditionOperator.Equal, id) } },
                 TopCount = 1,
             }).Entities.FirstOrDefault();
+        }
+
+        /// <summary>
+        /// A citizen's Draft → Submitted from Power Pages (KB-Q07): the portal session sends only al_requeststatus =
+        /// Submitted on its own draft. The applicant must be the session contact (IPluginExecutionContext2.PortalsContactId,
+        /// set by the platform, never by the payload). The server stamps the dates and writes the history row with the
+        /// contact as actor; the rest of the write goes through unchanged. Returns false when the Update is not one.
+        /// </summary>
+        private static bool TryPortalSubmit(ILocalPluginContext local, IPluginExecutionContext ctx, Entity target, string[] columns, Entity current, Guid sessionContact)
+        {
+            if (!columns.Contains(RequestColumns.RequestStatus, StringComparer.OrdinalIgnoreCase)) return false;
+
+            var requested = Common.Choice<RequestStatus>(target, RequestColumns.RequestStatus);
+            if (requested != RequestStatus.Submitted) return false;
+            local.Trace("al_request: portal submit");
+
+            var sys = local.OrgSvcFactory.CreateOrganizationService(null);
+            var request = sys.RetrieveMultiple(new QueryExpression(Tables.Request)
+            {
+                ColumnSet = new ColumnSet(
+                    RequestColumns.RequestStatus, RequestColumns.ApplicantContactId, RequestColumns.Name, RequestColumns.Description,
+                    RequestColumns.Priority, RequestColumns.RequestTypeId, RequestColumns.RequestNumber, RequestColumns.SubmittedOn),
+                Criteria = { Conditions = { new ConditionExpression(RequestColumns.Id, ConditionOperator.Equal, target.Id) } },
+                TopCount = 1,
+            }).Entities.FirstOrDefault();
+            if (request == null) return false;
+
+            var input = new PortalSubmitInput
+            {
+                Columns = columns,
+                RequestedStatus = requested,
+                IsPortalCaller = true,
+                SessionContactId = sessionContact,
+                CurrentStatus = current == null
+                    ? Common.Choice<RequestStatus>(request, RequestColumns.RequestStatus)
+                    : Common.Choice<RequestStatus>(current, RequestColumns.RequestStatus),
+                ApplicantContactId = request.GetAttributeValue<EntityReference>(RequestColumns.ApplicantContactId)?.Id,
+                Name = request.GetAttributeValue<string>(RequestColumns.Name),
+                Description = request.GetAttributeValue<string>(RequestColumns.Description),
+                HasPriority = request.GetAttributeValue<OptionSetValue>(RequestColumns.Priority) != null,
+                RequestType = LoadRequestType(sys, request.GetAttributeValue<EntityReference>(RequestColumns.RequestTypeId)),
+            };
+            if (!PortalSubmitRules.IsPortalSubmit(input)) return false;
+
+            var now = DateTime.UtcNow;
+            PortalSubmitRules.Validate(input, now).ThrowIfInvalid();
+
+            if (request.GetAttributeValue<DateTime?>(RequestColumns.SubmittedOn) == null) target[RequestColumns.SubmittedOn] = now;
+            target[RequestColumns.LastStatusChangedOn] = now;
+
+            Common.WriteStatusHistory(sys, request, RequestStatus.Draft, RequestStatus.Submitted, PortalSubmitRules.Action, null,
+                ActorChannel.PowerPages, null, sessionContact, PortalSubmitRules.OperationKey(request.Id), ctx.CorrelationId.ToString(), now);
+            return true;
+        }
+
+        /// <summary>
+        /// The contact of a Power Pages session: set by the platform (IPluginExecutionContext2), never by the payload, and
+        /// only for a caller that holds a portal role. Null for every other caller.
+        /// </summary>
+        private static Guid? PortalSessionContact(ILocalPluginContext local, IPluginExecutionContext ctx)
+        {
+            if (!(ctx is IPluginExecutionContext2 portal) || !portal.IsPortalsClientCall || portal.PortalsContactId == Guid.Empty) return null;
+            return IsPortalCaller(local, ctx) ? portal.PortalsContactId : (Guid?)null;
+        }
+
+        /// <summary>A request created from a portal session belongs to that contact: checked, or set when absent (RN-02).</summary>
+        private static void BindPortalApplicant(ILocalPluginContext local, IPluginExecutionContext ctx, Entity target)
+        {
+            var sessionContact = PortalSessionContact(local, ctx);
+            if (sessionContact == null) return;
+
+            var applicant = target.GetAttributeValue<EntityReference>(RequestColumns.ApplicantContactId);
+            PortalSubmitRules.ValidatePortalCreate(applicant?.Id, sessionContact.Value).ThrowIfInvalid();
+            if (applicant == null) target[RequestColumns.ApplicantContactId] = new EntityReference(Common.Contact, sessionContact.Value);
+        }
+
+        private static bool IsPortalApplicationUser(ILocalPluginContext local, IPluginExecutionContext ctx)
+        {
+            var sys = local.OrgSvcFactory.CreateOrganizationService(null);
+            return Common.HasAnyRole(sys, ctx.InitiatingUserId, SecurityRoles.PortalApplicationUser);
         }
 
         private static bool IsPortalCaller(ILocalPluginContext local, IPluginExecutionContext ctx)

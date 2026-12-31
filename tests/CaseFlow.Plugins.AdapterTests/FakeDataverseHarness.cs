@@ -283,8 +283,13 @@ namespace CaseFlow.Plugins.AdapterTests
         public void Trace(string format, params object[] args) => Lines.Add(string.Format(format, args ?? new object[0]));
     }
 
-    public sealed class FakePluginContext : IPluginExecutionContext
+    public sealed class FakePluginContext : IPluginExecutionContext2
     {
+        public Guid PortalsContactId { get; set; }
+        public bool IsPortalsClientCall { get; set; }
+        public Guid InitiatingUserApplicationId => Guid.Empty;
+        public Guid InitiatingUserAzureActiveDirectoryObjectId => Guid.Empty;
+        public Guid UserAzureActiveDirectoryObjectId => Guid.Empty;
         public int Stage { get; set; } = 30;
         public IPluginExecutionContext ParentContext { get; set; }
         public int Mode => 0;

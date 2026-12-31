@@ -14,6 +14,7 @@ namespace CaseFlow.Plugins
     internal static class Common
     {
         public const string SystemUser = "systemuser";
+        public const string Contact = "contact";
         public const string Team = "team";
         public const string OwnerId = "ownerid";
         private const string StateCode = "statecode";
@@ -219,6 +220,11 @@ namespace CaseFlow.Plugins
         /// </summary>
         public static Guid WriteStatusHistory(IOrganizationService sys, Entity request, RequestStatus from, RequestStatus to, string action,
             string reason, ActorChannel? channel, Guid actorUserId, string operationKey, string correlationId, DateTime utcNow)
+            => WriteStatusHistory(sys, request, from, to, action, reason, channel, actorUserId, null, operationKey, correlationId, utcNow);
+
+        /// <summary>As above; with <paramref name="actorContactId"/> the actor is that contact (a portal citizen), not a user.</summary>
+        public static Guid WriteStatusHistory(IOrganizationService sys, Entity request, RequestStatus from, RequestStatus to, string action,
+            string reason, ActorChannel? channel, Guid? actorUserId, Guid? actorContactId, string operationKey, string correlationId, DateTime utcNow)
         {
             var last = sys.RetrieveMultiple(new QueryExpression(Tables.StatusHistory)
             {
@@ -230,7 +236,7 @@ namespace CaseFlow.Plugins
 
             var entry = StatusHistoryFactory.Create(
                 request.Id, request.GetAttributeValue<string>(RequestColumns.RequestNumber), from, to, action, reason,
-                actorUserId, null, channel, operationKey, utcNow,
+                actorContactId.HasValue ? null : actorUserId, actorContactId, channel, operationKey, utcNow,
                 (last?.GetAttributeValue<int?>(StatusHistoryColumns.Sequence) ?? 0) + 1, correlationId);
 
             var row = new Entity(Tables.StatusHistory)
@@ -240,11 +246,12 @@ namespace CaseFlow.Plugins
                 [StatusHistoryColumns.FromStatus] = new OptionSetValue((int)entry.FromStatus),
                 [StatusHistoryColumns.ToStatus] = new OptionSetValue((int)entry.ToStatus),
                 [StatusHistoryColumns.Action] = entry.Action,
-                [StatusHistoryColumns.ActorUserId] = new EntityReference(SystemUser, actorUserId),
                 [StatusHistoryColumns.ChangedOn] = entry.ChangedOnUtc,
                 [StatusHistoryColumns.Sequence] = entry.Sequence,
                 [StatusHistoryColumns.OperationKey] = entry.OperationKey,
             };
+            if (entry.ActorUserId != null) row[StatusHistoryColumns.ActorUserId] = new EntityReference(SystemUser, entry.ActorUserId.Value);
+            if (entry.ActorContactId != null) row[StatusHistoryColumns.ActorContactId] = new EntityReference(Contact, entry.ActorContactId.Value);
             if (entry.Reason != null) row[StatusHistoryColumns.Reason] = entry.Reason;
             if (entry.CorrelationId != null) row[StatusHistoryColumns.CorrelationId] = entry.CorrelationId;
             if (entry.ActorChannel != null) row[StatusHistoryColumns.ActorChannel] = new OptionSetValue((int)entry.ActorChannel.Value);

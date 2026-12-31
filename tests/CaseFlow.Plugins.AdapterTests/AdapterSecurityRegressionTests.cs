@@ -674,5 +674,181 @@ namespace CaseFlow.Plugins.AdapterTests
 
             Run(new ValidateRequest(null, null), RequestMessage("Update", target, api));
         }
+        // ---- KB-Q07: citizen submit from Power Pages
+
+        private static readonly Guid CitizenA = Guid.NewGuid();
+        private static readonly Guid CitizenB = Guid.NewGuid();
+
+        private Guid SeedPortalDraft(Guid applicant, RequestStatus status = RequestStatus.Draft) => _db.Seed(Tables.Request,
+            (RequestColumns.RequestStatus, Option(status)),
+            (RequestColumns.RequestNumber, "CF-000777"),
+            (RequestColumns.Name, "Synthetic request"),
+            (RequestColumns.Description, "Synthetic description"),
+            (RequestColumns.Priority, new OptionSetValue(120910001)),
+            (RequestColumns.ApplicantContactId, new EntityReference("contact", applicant)),
+            (RequestColumns.RequestTypeId, new EntityReference(Tables.RequestType, SeedRequestType())));
+
+        private FakePluginContext PortalUpdate(Entity target, Guid? sessionContact, bool clientCall = true)
+        {
+            _db.GrantRole(Actor, SecurityRoles.PortalApplicationUser);
+            var context = RequestMessage("Update", target);
+            context.IsPortalsClientCall = clientCall;
+            context.PortalsContactId = sessionContact ?? Guid.Empty;
+            return context;
+        }
+
+        private static Entity StatusTarget(Guid requestId, RequestStatus status)
+            => new Entity(Tables.Request, requestId) { [RequestColumns.RequestStatus] = Option(status) };
+
+        [Fact]
+        public void KBQ07_citizen_submits_own_draft_and_the_server_stamps_dates_and_history()
+        {
+            var request = SeedPortalDraft(CitizenA);
+            var target = StatusTarget(request, RequestStatus.Submitted);
+
+            Run(new ValidateRequest(null, null), PortalUpdate(target, CitizenA));
+
+            Assert.NotNull(target.GetAttributeValue<DateTime?>(RequestColumns.SubmittedOn));
+            Assert.NotNull(target.GetAttributeValue<DateTime?>(RequestColumns.LastStatusChangedOn));
+            var history = Assert.Single(_db.Rows(Tables.StatusHistory));
+            Assert.Equal("Submit", history.GetAttributeValue<string>(StatusHistoryColumns.Action));
+            Assert.Equal(CitizenA, history.GetAttributeValue<EntityReference>(StatusHistoryColumns.ActorContactId).Id);
+            Assert.False(history.Contains(StatusHistoryColumns.ActorUserId));
+            Assert.Equal((int)ActorChannel.PowerPages, history.GetAttributeValue<OptionSetValue>(StatusHistoryColumns.ActorChannel).Value);
+            Assert.Equal((int)RequestStatus.Submitted, history.GetAttributeValue<OptionSetValue>(StatusHistoryColumns.ToStatus).Value);
+            Assert.All(_db.Writes, c => Assert.True(c.Elevated));
+        }
+
+        [Fact]
+        public void KBQ07_citizen_cannot_submit_another_contacts_draft()
+        {
+            var request = SeedPortalDraft(CitizenB);
+
+            var error = Refused(new ValidateRequest(null, null), PortalUpdate(StatusTarget(request, RequestStatus.Submitted), CitizenA));
+
+            Assert.StartsWith("CASEFLOW_AUTHORIZATION", error.Message);
+            Assert.Empty(_db.Rows(Tables.StatusHistory));
+        }
+
+        [Fact]
+        public void KBQ07_submitted_request_cannot_be_submitted_again()
+        {
+            var request = SeedPortalDraft(CitizenA, RequestStatus.Submitted);
+
+            var error = Refused(new ValidateRequest(null, null), PortalUpdate(StatusTarget(request, RequestStatus.Submitted), CitizenA));
+
+            Assert.StartsWith("CASEFLOW_FUNCTIONAL", error.Message);
+            Assert.Empty(_db.Rows(Tables.StatusHistory));
+        }
+
+        [Theory]
+        [InlineData(RequestStatus.Approved)]
+        [InlineData(RequestStatus.Closed)]
+        [InlineData(RequestStatus.InReview)]
+        public void KBQ07_citizen_cannot_forge_any_other_status(RequestStatus forged)
+        {
+            var request = SeedPortalDraft(CitizenA);
+
+            var error = Refused(new ValidateRequest(null, null), PortalUpdate(StatusTarget(request, forged), CitizenA));
+
+            Assert.StartsWith("CASEFLOW_AUTHORIZATION", error.Message);
+            Assert.Empty(_db.Rows(Tables.StatusHistory));
+        }
+
+        [Fact]
+        public void KBQ07_submit_with_server_dates_in_the_payload_is_refused()
+        {
+            var request = SeedPortalDraft(CitizenA);
+            var target = StatusTarget(request, RequestStatus.Submitted);
+            target[RequestColumns.SubmittedOn] = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
+            var error = Refused(new ValidateRequest(null, null), PortalUpdate(target, CitizenA));
+
+            Assert.StartsWith("CASEFLOW_AUTHORIZATION", error.Message);
+            Assert.Empty(_db.Rows(Tables.StatusHistory));
+        }
+
+        [Fact]
+        public void KBQ07_portal_role_without_a_portal_session_cannot_submit()
+        {
+            var request = SeedPortalDraft(CitizenA);
+
+            var error = Refused(new ValidateRequest(null, null), PortalUpdate(StatusTarget(request, RequestStatus.Submitted), CitizenA, clientCall: false));
+
+            Assert.StartsWith("CASEFLOW_AUTHORIZATION", error.Message);
+            Assert.Empty(_db.Rows(Tables.StatusHistory));
+        }
+
+        [Fact]
+        public void KBQ07_internal_user_with_a_contact_id_cannot_use_the_portal_path()
+        {
+            ActAsOfficer();
+            var request = SeedPortalDraft(CitizenA);
+            var context = RequestMessage("Update", StatusTarget(request, RequestStatus.Submitted));
+            context.IsPortalsClientCall = true;
+            context.PortalsContactId = CitizenA;
+
+            var error = Refused(new ValidateRequest(null, null), context);
+
+            Assert.StartsWith("CASEFLOW_AUTHORIZATION", error.Message);
+            Assert.Empty(_db.Rows(Tables.StatusHistory));
+        }
+        [Theory]
+        [InlineData("al_name")]
+        [InlineData("al_description")]
+        [InlineData("al_applicantcontactid")]
+        public void KBQ07_portal_session_cannot_edit_or_reassign_a_draft(string column)
+        {
+            var request = SeedPortalDraft(CitizenA);
+            var target = new Entity(Tables.Request, request);
+            target[column] = column == RequestColumns.ApplicantContactId ? (object)new EntityReference("contact", CitizenB) : "Changed";
+
+            var error = Refused(new ValidateRequest(null, null), PortalUpdate(target, CitizenA));
+
+            Assert.StartsWith("CASEFLOW_AUTHORIZATION", error.Message);
+        }
+
+        private FakePluginContext PortalCreate(Entity target, Guid sessionContact)
+        {
+            _db.GrantRole(Actor, SecurityRoles.PortalApplicationUser);
+            var context = RequestMessage("Create", target);
+            context.IsPortalsClientCall = true;
+            context.PortalsContactId = sessionContact;
+            return context;
+        }
+
+        [Fact]
+        public void KBQ07_portal_create_for_another_contact_is_refused()
+        {
+            var target = NewRequest(null);
+            target[RequestColumns.ApplicantContactId] = new EntityReference("contact", CitizenB);
+
+            var error = Refused(new ValidateRequest(null, null), PortalCreate(target, CitizenA));
+
+            Assert.StartsWith("CASEFLOW_AUTHORIZATION", error.Message);
+        }
+
+        [Fact]
+        public void KBQ07_portal_create_is_bound_to_the_session_contact()
+        {
+            var own = NewRequest(null);
+            own[RequestColumns.ApplicantContactId] = new EntityReference("contact", CitizenA);
+            Run(new ValidateRequest(null, null), PortalCreate(own, CitizenA));
+            Assert.Equal(CitizenA, own.GetAttributeValue<EntityReference>(RequestColumns.ApplicantContactId).Id);
+
+            var unbound = NewRequest(null);
+            Run(new ValidateRequest(null, null), PortalCreate(unbound, CitizenA));
+            Assert.Equal(CitizenA, unbound.GetAttributeValue<EntityReference>(RequestColumns.ApplicantContactId).Id);
+        }
+        [Fact]
+        public void KBQ07_portal_application_user_without_session_contact_cannot_edit_a_draft()
+        {
+            var request = SeedPortalDraft(CitizenA);
+            var target = new Entity(Tables.Request, request) { [RequestColumns.Name] = "Changed" };
+
+            var error = Refused(new ValidateRequest(null, null), PortalUpdate(target, null, clientCall: false));
+
+            Assert.StartsWith("CASEFLOW_AUTHORIZATION", error.Message);
+        }
     }
 }
